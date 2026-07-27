@@ -152,8 +152,8 @@ same address: fine (sequential). `req == 0000` (fully ghosted warp): pulse
 
 ## 9. `top`  (Phase 3+)
 
-Wires everything; owns the SRAM port mux (`core.busy ? core : dma`), the 2-FF rx
-synchronizer feed-through, LED debug assignments (suggest: led[0]=heartbeat blink,
+Wires everything; owns the SRAM port mux (`core.busy ? core : dma`), connects the
+2-FF-synchronized `uart_rx`, and assigns debug LEDs (suggest: led[0]=heartbeat blink,
 led[1]=core.busy, led[2]=dma in PAYLOAD, led[3..5]=fsm state bits), and (Phase 9
 stretch) the rPLL. Constraint file `constraints/tangnano20k.cst` maps clk/rx/tx/leds
 — pin numbers verified against Sipeed's official pinout, never from memory.
