@@ -17,9 +17,13 @@ module uart_rx #(
     reg [15:0] tick;
     reg [2:0] bit_index;
     reg [7:0] shift_reg;
+    reg rx_meta;
+    reg rx_sync;
 
     always @(posedge clk) begin
         if (rst) begin
+            rx_meta <= 1'b1;
+            rx_sync <= 1'b1;
             state <= IDLE;
             tick <= 16'd0;
             bit_index <= 3'd0;
@@ -27,12 +31,14 @@ module uart_rx #(
             byte_out <= 8'd0;
             byte_valid <= 1'b0;
         end else begin
+            rx_meta <= rx;
+            rx_sync <= rx_meta;
             byte_valid <= 1'b0;
 
             case (state)
                 IDLE: begin
                     tick <= 16'd0;
-                    if (!rx) begin
+                    if (!rx_sync) begin
                         state <= START;
                     end
                 end
@@ -40,7 +46,7 @@ module uart_rx #(
                 START: begin
                     if (tick == HALF_TICK) begin
                         tick <= 16'd0;
-                        if (!rx) begin
+                        if (!rx_sync) begin
                             bit_index <= 3'd0;
                             state <= DATA;
                         end else begin
@@ -54,7 +60,7 @@ module uart_rx #(
                 DATA: begin
                     if (tick == BIT_TICK - 1) begin
                         tick <= 16'd0;
-                        shift_reg[bit_index] <= rx;
+                        shift_reg[bit_index] <= rx_sync;
 
                         if (bit_index == 3'd7) begin
                             state <= STOP;
