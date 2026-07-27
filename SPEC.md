@@ -136,8 +136,10 @@ NOTES.md    warm notes: current state + exact next bug, one entry per session
 
 ## 10. Current Status  *(update every session)*
 
-- Phase: 2 complete (UART receive/transmit link)
-- Last green: `0x41 → 0x42` and 1,000/1,000 incremented bytes passed on hardware at 115200 baud
-- Hardware note: boot the verified image from external flash after reconnecting; use macOS
-  `IOSSIOSPEED` and the BL616 half-duplex pattern (finish upload, then transmit replies)
-- Next action: Phase 3 — add SRAM and the UART DMA protocol
+- Phase: 3 complete (4096×16 SRAM and UART DMA loader)
+- Last green: 10/10 random 4,096-byte WRITE/READ hardware round trips at 115200 baud
+- Hardware note: Phase 3 is stored in external flash; use macOS `IOSSIOSPEED` and
+  the BL616 half-duplex pattern (finish each request before receiving its reply)
+- Post-Phase 2 demo: signed Q8.8 UART division is verified in SRAM; `5.5 / 2.0`
+  returned `2.75` (`0x02C0`).
+- Next action: Phase 4 — freeze the ISA and implement the Python assembler
