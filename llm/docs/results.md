@@ -14,6 +14,13 @@ instruction-level reference (`ref/tllm_ref.py` with the bit-exact VPU model).
 
 | **BitNet b1.58 3B** | **3.3B** | ternary, streamed from host RAM (646 MB base-3 + 51 MB int4 lm_head per pass) | 54 MHz | **"The capital of France is Paris. It"** (3 tokens, 2668 s) | prompt (6 positions) in one 889 s pass; then 890 s per generated token (link-bound, as predicted) |
 
+**12.9 Mbaud link** (docs/link.md; bitstream tllm54f): stories260K 40/40
+bit-exact (upload 1.2 MB/s), tiny streamed model bit-exact at kmax 1 and 3
+(0.25 s / 0.20 s instead of 0.40 / 0.33 s). BitNet-large, 6-token prompt,
+kmax 8, GPTQ classifier: **125 s per weight pass** (was 206 s), tokens
+[278, 7483, 310, 278] = the bit-exact reference (`ref/run_bitnet_ref.py
+--kmax 8 --cls-quant gptq-mse --vpu ref`, 68 s on the host).
+
 **Prefill** (prompt positions share one weight pass, docs/perf.md lever 1):
 BitNet-large, 6-token prompt "The capital of France is": first generated
 token after **206 s with kmax 8** (one pass over the weights) instead of
@@ -39,6 +46,38 @@ the capital of the world" - 11 tokens in **9 weight passes instead of 12**
 (2 prefill passes; run 4 accepted " of", run 9 accepted " of the" and added
 " world"). ~206 s per pass when the Mac stayed awake (the wall time, 22820 s,
 includes hours of idle sleep - long runs now go under `caffeinate`).
+
+**Classifier format** (`models/head_eval.py`: integer variants computed
+exactly as the MXU does; "top1" = how often the argmax equals the fp32
+classifier's, i.e. greedy decoding agrees with the full-precision model at
+that step; GPTQ calibrated on C4, scored on held-out text):
+
+| BitNet 3B classifier | MB/pass | TinyStories d ppl | top1 | WikiText-2 d ppl | top1 |
+|----------------------|---------|-------------------|------|------------------|------|
+| int8 absmax | 102.4 | +0.08% | 98.7% | +0.09% | 98.5% |
+| int4 absmax (old default) | 51.2 | +1.46% | 93.4% | +1.23% | 92.2% |
+| int4 GPTQ + clip search | 51.2 | +0.70% | 95.4% | +0.94% | 94.8% |
+| **int8 ids < 4096 + int4 GPTQ** | **57.8** | **+0.50%** | **97.1%** | **+0.56%** | **96.3%** |
+
+The split keeps int8 rows for the 4096 lowest token ids (the most frequent
+BPE pieces) and is most of int8's fidelity for 13% of its extra bytes (+0.9%
+time per pass). On BitNet-large (TinyStories) the int4 absmax head costs
++2.09% ppl and 91.1% agreement and flips "The capital of France is" from
+" Paris" (fp32 margin only +0.08) to " the"; GPTQ + clip search +0.35% / 96.5%.
+
+**Draft model for the 3B** (`models/draft_eval.py`, teacher-forced on
+held-out text: alpha = P(draft's greedy token = the 3B's); tokens per weight
+pass simulated from the per-position agreement, prefix acceptance):
+
+| draft | set | alpha | kmax 2 | kmax 4 | kmax 8 |
+|-------|-----|-------|--------|--------|--------|
+| BitNet-large (0.7B) | TinyStories | 0.761 | 1.76 | 2.77 | 3.68 |
+| BitNet-large (0.7B) | WikiText-2  | 0.724 | 1.72 | 2.64 | 3.41 |
+| BitNet-xl (1.3B)    | TinyStories | 0.791 | 1.79 | 2.91 | 4.04 |
+| BitNet-xl (1.3B)    | WikiText-2  | 0.746 | 1.75 | 2.73 | 3.63 |
+
+The draft runs on the host and only proposes; the FPGA's 3B computes every
+emitted token (output identical to plain greedy decoding on the chip).
 
 **Weight entropy** (3B, all 3.22 G ternary weights): 35-44% zeros; 1.576
 bit/weight per trit, 1.566 for the 5-trit groups the base-3 bytes hold,
