@@ -58,6 +58,18 @@ LINE_RATES = {
 LINK_BAUD = int(os.environ.get("TLLM_BAUD", 12_904_800))
 
 
+def set_spec_mode(port, on):
+    """'V on': speculative mode on/off. The mode lives in the chip until reset,
+    so every runtime sets the one it needs - a chip left in speculative mode
+    by an earlier run would otherwise wait for drafts the host never sends.
+    Bitstreams older than speculative verification have no 'V' and send no
+    reply; that is fine, they are never in speculative mode."""
+    port.write(b"V" + bytes([1 if on else 0]))
+    r = port.read_exact(1, 0.2)
+    if r not in (b"v", b""):
+        raise RuntimeError(f"unexpected reply to 'V': {r!r}")
+
+
 def line_rate(baud):
     """The measured line rate nearest to `baud` (within 1%), else None."""
     for r in LINE_RATES:

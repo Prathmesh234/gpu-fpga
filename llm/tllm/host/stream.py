@@ -126,11 +126,12 @@ class DraftModel:
 
 class Board:
     def __init__(self):
-        from tllm.host.usb import UsbPort, LINK_BAUD
+        from tllm.host.usb import UsbPort, LINK_BAUD, set_spec_mode
         self.p = UsbPort(LINK_BAUD)
         self.p.write(b"E")
         if self.p.read_exact(1, 1.0) != b"e":
             raise RuntimeError("board not responding; is the TLLM bitstream loaded?")
+        set_spec_mode(self.p, False)      # callers that want drafts send 'V 1' themselves
         self.credit = 0           # ring words consumed (from credits)
         self.tokens = []
         self.runs_done = 0        # 0xFFFE markers seen (speculative mode)

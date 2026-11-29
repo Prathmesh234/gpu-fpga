@@ -12,7 +12,7 @@ import time
 import numpy as np
 
 from tllm import isa
-from tllm.host.usb import UsbPort, LINK_BAUD
+from tllm.host.usb import UsbPort, LINK_BAUD, set_spec_mode
 
 CHUNK = 1 << 15          # words per W command (128 KB)
 
@@ -24,6 +24,7 @@ class Board:
         r = self.p.read_exact(1, 1.0)
         if r != b"e":
             raise RuntimeError(f"board not responding (got {r!r}); is the TLLM bitstream loaded?")
+        set_spec_mode(self.p, False)      # resident models never use drafts
 
     def checksum(self, addr, n):
         self.p.write(b"C" + struct.pack("<I", addr)[:3] + struct.pack("<I", n)[:3])
