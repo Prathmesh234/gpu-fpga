@@ -1,7 +1,7 @@
 """BitNet in the TLLM system reference vs the numpy float/quant model.
   python3 llm/ref/run_bitnet_ref.py [large|xl|3B] "<prompt>" [ngen] [--seq N] [--cls i4|i8]
       [--kmax K] [--chunk C] [--ochunk O] [--lmchunk L] [--cls-quant absmax|mse|gptq-mse]
-      [--cls-split N] [--vpu ref]
+      [--cls-split N] [--vpu ref] [--no-float]
 With the options host/tllm_stream.py was given (and --vpu ref, the bit-exact
 VPU model) the TLLM tokens are exactly what the board must produce."""
 import os, sys, time
@@ -43,6 +43,8 @@ t0 = time.time()
 out = m.run(ptoks, ngen)
 dt = time.time() - t0
 print("TLLM :", repr(sp.decode(ptoks[1:] + out)), out, f"({dt:.0f}s)", flush=True)
+if "--no-float" in a:             # only the chip's tokens (saves a second model in RAM)
+    sys.exit(0)
 qm = bitnet.Bitnet(which, lm_head=WeightQuant(kind="int4" if cls == isa.FMT_I4 else "int8", group=None))
 ref = qm.generate(ptoks, ngen)[len(ptoks):]
 print("ref  :", repr(sp.decode(ptoks[1:] + ref)))

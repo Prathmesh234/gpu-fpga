@@ -111,7 +111,7 @@ module ctrl #(
     wire [15:0] hkv = H >> kvshift;
     reg [20:0] hk_prod, l_prod;
     // prefill position loop
-    reg [15:0] kmax, batch, K;
+    reg [3:0]  kmax, batch, K;   // KMAX <= 8 (per-position state is 8 deep)
     reg [IMEM_AW-1:0] lk_start, lk_end;
     reg        lk_rw;
     reg [20:0] ks_sd, k_sd;     // K*ks_sd: the position's slot
@@ -146,15 +146,15 @@ module ctrl #(
         hk_prod <= hkv[12:0] * hs_sd;
         l_prod  <= L[12:0] * ls_sd;
         h_sd    <= hk_prod + l_prod;
-        k_sd    <= K[12:0] * ks_sd;
+        k_sd    <= K * ks_sd;
         h_arg   <= H * {3'b000, hs_scr};
     end
     wire [15:0] left_in_prompt = plen - pos;
-    wire [15:0] setk_kmax = (ins[`K_KMAX] == 0) ? 16'd1 : ins[`K_KMAX];
-    wire [15:0] setk_pf   = left_in_prompt + {12'd0, nd_run};          // prompt end + drafts
-    wire [15:0] setk_batch = (pos >= plen) ? (16'd1 + {12'd0, nd_run}) :
-                             (setk_kmax < left_in_prompt) ? setk_kmax :
-                             (setk_pf < setk_kmax) ? setk_pf : setk_kmax;
+    wire [3:0]  setk_kmax = (ins[`K_KMAX] == 0) ? 4'd1 : ins[`K_KMAX] ;  // truncated: KMAX <= 8
+    wire [4:0]  setk_pf   = {1'b0, left_in_prompt[3:0]} + {1'b0, nd_run};  // prompt end + drafts
+    wire [3:0]  setk_batch = (pos >= plen) ? (4'd1 + nd_run) :
+                             ({12'd0, setk_kmax} < left_in_prompt) ? setk_kmax :
+                             (setk_pf < {1'b0, setk_kmax}) ? setk_pf[3:0] : setk_kmax;
     wire [15:0] batch_for = (pos < plen) ? ((kmax < left_in_prompt) ? kmax : left_in_prompt) : 16'd1;
 
     wire [7:0] op   = ins[`C_OP];
@@ -182,10 +182,10 @@ module ctrl #(
     // inner loop closes first; when it is done (or absent) the outer loop is checked
     task automatic advance;
         begin
-            if (in_loopk && pc == lk_end && (K + 16'd1 < batch)) begin
-                K <= K + 16'd1; pc <= lk_start; ring_rewind <= lk_rw;
+            if (in_loopk && pc == lk_end && ({1'b0, K} + 5'd1 < {1'b0, batch})) begin
+                K <= K + 4'd1; pc <= lk_start; ring_rewind <= lk_rw;
             end else if (in_loopk && pc == lk_end && !(in_loop && pc == lp_end && lp_start > lk_start)) begin
-                in_loopk <= 1'b0; K <= batch - 16'd1;
+                in_loopk <= 1'b0; K <= batch - 4'd1;
                 // the K loop was the innermost: continue with the enclosing loops
                 if (in_loop && pc == lp_end && (H + 16'd1 < lp_count)) begin H <= H + 16'd1; pc <= lp_start; end
                 else begin
@@ -226,9 +226,8 @@ module ctrl #(
         end else begin
             if (running) begin
                 cyc_total <= cyc_total + 1'b1;
-                if (unit == 2'd1) cyc_vpu <= cyc_vpu + 1'b1;
+                // (VPU and DMA busy counters dropped for area; RTL simulation gives the breakdown)
                 if (unit == 2'd2) cyc_mxu <= cyc_mxu + 1'b1;
-                if (unit == 2'd3) cyc_dma <= cyc_dma + 1'b1;
             end
             case (st)
                 S_IDLE: if (run_start) begin
@@ -271,17 +270,18 @@ module ctrl #(
                             // drafts (after the prompt's last tokens), so wait for them
                             // first; SETK then executes again (pc unchanged).
                             kmax <= setk_kmax;
-                            if (spec_en && pos < plen && left_in_prompt <= setk_kmax && !pf_got)
+                            if (spec_en && pos < plen && left_in_prompt <= {12'd0, setk_kmax} && !pf_got)
                                 st <= S_WAITK;
                             else begin
-                                batch <= setk_batch; K <= setk_batch - 16'd1;
+                                batch <= setk_batch; K <= setk_batch - 4'd1;
                                 advance();
                             end
                         end
                         OP_LOOPK: begin
                             in_loopk <= (ins[`L_LEN] != 0);
                             // pred: start at the first position whose next token matters
-                            K <= (ins[`L_PRED] && pos < plen) ? (plen - 16'd1 - pos) : 16'd0;
+                            // (< KMAX whenever the loop body runs: the prompt-ending run)
+                            K <= (ins[`L_PRED] && pos < plen) ? (plen[3:0] - 4'd1 - pos[3:0]) : 4'd0;
                             lk_rw <= ins[`L_RW];
                             lk_start <= pc + 1'b1; lk_end <= pc + ins[`L_LEN];
                             ring_mark <= 1'b1;
@@ -362,7 +362,7 @@ module ctrl #(
                 S_END: begin
                     in_loop <= 1'b0; H <= 0; in_loopl <= 1'b0; L <= 0; in_loopk <= 1'b0;
                     if ((pos + batch) < plen) begin
-                        pr_raddr <= pos[PR_AW-1:0] + batch[PR_AW-1:0]; st <= S_ENDTOK;
+                        pr_raddr <= pos[PR_AW-1:0] + {{(PR_AW-4){1'b0}}, batch}; st <= S_ENDTOK;
                     end else begin
                         // a token-emitting run: the one that ends the prompt (current
                         // token = the prompt's last, at batch index plen-1-pos) or a
@@ -373,7 +373,7 @@ module ctrl #(
                 end
                 // count the drafts that equal the chip's own prediction one position earlier
                 S_ACC: begin
-                    if (acc < nd_run && ({12'd0, aoff} + {12'd0, acc} + 16'd1 < batch) && bidx_r == draft_r)
+                    if (acc < nd_run && ({1'b0, aoff} + {1'b0, acc} + 5'd1 < {1'b0, batch}) && bidx_r == draft_r)
                         acc <= acc + 4'd1;
                     else begin samp <= bidx_r; emi <= 4'd0; st <= S_EMIT; end
                 end
