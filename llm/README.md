@@ -1,5 +1,9 @@
 # TLLM — LLM inference on a Tang Nano 20K
 
+**BitNet b1.58 3B on a $30 FPGA: "The capital of France is Paris."**
+The 3.3B-parameter model's weights live in the host Mac's RAM and stream over
+USB every pass; the FPGA does all the math.
+
 A purpose-built LLM accelerator for the Tang Nano 20K (Gowin GW2AR-18C: 20k
 LUT, 46 block RAMs, 8 MB in-package SDRAM), with the host Mac as the memory
 for models that do not fit on the board. Goal: run a 3B-parameter model
@@ -52,8 +56,9 @@ receives token ids.
 | 1 | stories260K (int8) | SDRAM | **on board: 40/40 tokens bit-exact, 406 tok/s** |
 | 2 | stories15M (int4, 128 ctx) | SDRAM | **on board: 100/100 bit-exact, 24 tok/s** |
 | 3 | BitNet b1.58 large (0.7B) | host RAM, streamed | **on board: generated tokens = bit-exact reference; 206 s/token (link-bound)** |
-| 3b | prefill (prompt positions share one weight pass) | — | on board (tiny streamed model, bit-exact); BitNet-large run in progress |
-| 4 | BitNet b1.58 3B | host RAM, streamed | layout fits (S=32, kmax 8, 1 MB ring); ~890 s/token expected |
+| 3b | prefill (prompt positions share one weight pass) | — | **on board: BitNet-large 6-token prompt in 206 s instead of 1078 s** |
+| 5 | speculative verification (drafts checked in one pass) | — | bit-exact in full-chip RTL simulation (3 tokens/pass with good drafts); board bitstream built |
+| 4 | **BitNet b1.58 3B** | host RAM, streamed | **on board: "The capital of France is Paris"; prompt in one 889 s pass, ~890 s/token (link-bound)** |
 
 Open items: 72 MHz (post-route STA passes but the board computes wrong at
 72 MHz - DSP paths are untimed by nextpnr; runs at 54 MHz), speculative

@@ -116,13 +116,23 @@ module ctrl #(
     reg        lk_rw;
     reg [20:0] ks_sd, k_sd;     // K*ks_sd: the position's slot
     wire [15:0] pe = pos + K;   // effective position
-    // drafts and per-position predictions (KMAX <= 8)
+    // drafts and per-position predictions (KMAX <= 8), in LUT RAM: one write
+    // and one (asynchronous) read port each; only one entry is read per state
     reg [15:0] draft [0:7];
     reg [3:0]  nd, nd_run;
     reg        draft_ok;
-    reg [31:0] bkey [0:7];
-    reg [15:0] bidx [0:7];
+    reg [47:0] best [0:7];      // {key[31:0], index[15:0]}
     reg [7:0]  bv;
+    reg        b_we;
+    reg [2:0]  b_wa;
+    reg [47:0] b_wd;
+    wire [2:0] b_ra;            // set below, after the state register
+    wire [47:0] b_rd = best[b_ra];
+    wire [31:0] bkey_r = b_rd[47:16];
+    wire [15:0] bidx_r = b_rd[15:0];
+    wire [2:0] d_ra;
+    wire [15:0] draft_r = draft[d_ra];
+    always @(posedge clk) if (b_we) best[b_wa] <= b_wd;
     reg [15:0] h_arg;           // H*hs_scr for argmax row offsets (16 bits)
     reg [3:0]  acc;
     reg [3:0]  emi;
@@ -156,6 +166,8 @@ module ctrl #(
                S_WAITD = 5'd14, S_ACC = 5'd15, S_EMIT = 5'd16, S_NEXT = 5'd17;
     reg [4:0] st;
     integer i;
+    assign b_ra = (st == S_ACC || st == S_EMIT) ? acc[2:0] : (st == S_END) ? (batch[2:0] - 3'd1) : K[2:0];
+    assign d_ra = (st == S_ACC) ? acc[2:0] : emi[2:0];
 
     // advance the pc, honouring an active head loop
     // inner loop closes first; when it is done (or absent) the outer loop is checked
@@ -192,7 +204,7 @@ module ctrl #(
 
     always @(posedge clk) begin
         v_start <= 1'b0; m_start <= 1'b0; d_start <= 1'b0; tok_valid <= 1'b0;
-        ring_mark <= 1'b0; ring_rewind <= 1'b0;
+        ring_mark <= 1'b0; ring_rewind <= 1'b0; b_we <= 1'b0;
         if (dr_valid) begin draft_ok <= 1'b1; nd <= dr_nd; end
         if (rst) begin
             draft_ok <= 1'b0; nd <= 4'd0; bv <= 8'd0;
@@ -326,9 +338,9 @@ module ctrl #(
                         if (unit == 2'd1 && ins[`V_R] != 0) sreg[ins[`V_R]] <= v_r;
                         if (unit == 2'd2 && ins[`M_ARGMAX]) begin
                             // per-position best, first maximum in row order wins
-                            if (!bv[K[2:0]] || m_samp_key > bkey[K[2:0]]) begin
-                                bkey[K[2:0]] <= m_samp_key;
-                                bidx[K[2:0]] <= m_samp + (ins[`M_HEAD_H] ? h_arg : 16'd0);
+                            if (!bv[K[2:0]] || m_samp_key > bkey_r) begin
+                                b_we <= 1'b1; b_wa <= K[2:0];
+                                b_wd <= {m_samp_key, m_samp + (ins[`M_HEAD_H] ? h_arg : 16'd0)};
                                 bv[K[2:0]] <= 1'b1;
                             end
                         end
@@ -342,7 +354,7 @@ module ctrl #(
                         pr_raddr <= pos[PR_AW-1:0] + batch[PR_AW-1:0]; st <= S_ENDTOK;
                     end else if (pos < plen) begin
                         // this batch finished the prompt: its last position predicts
-                        samp <= bidx[batch[2:0] - 3'd1]; acc <= 4'd0; nd_run <= 4'd0; emi <= 4'd0;
+                        samp <= bidx_r; acc <= 4'd0; nd_run <= 4'd0; emi <= 4'd0;
                         st <= S_EMIT;
                     end else begin
                         acc <= 4'd0; emi <= 4'd0; st <= S_ACC;
@@ -350,13 +362,13 @@ module ctrl #(
                 end
                 // count the drafts that equal the chip's own prediction one position earlier
                 S_ACC: begin
-                    if (acc < nd_run && ({12'd0, acc} + 16'd1 < batch) && bidx[acc[2:0]] == draft[acc[2:0]]) acc <= acc + 4'd1;
-                    else begin samp <= bidx[acc[2:0]]; emi <= 4'd0; st <= S_EMIT; end
+                    if (acc < nd_run && ({12'd0, acc} + 16'd1 < batch) && bidx_r == draft_r) acc <= acc + 4'd1;
+                    else begin samp <= bidx_r; emi <= 4'd0; st <= S_EMIT; end
                 end
                 // emit the accepted drafts, then the prediction after them
                 S_EMIT: begin
                     tok_valid <= 1'b1;
-                    tok_out <= (emi < acc) ? draft[emi[2:0]] : samp;
+                    tok_out <= (emi < acc) ? draft_r : samp;
                     emitted <= emitted + 1'b1;
                     if (emi == acc) st <= S_NEXT;
                     else emi <= emi + 4'd1;
