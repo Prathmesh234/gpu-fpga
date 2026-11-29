@@ -59,4 +59,5 @@
 `define L_COUNT 118:103
 `define L_LEN 102:93
 `define L_RW 92:92
+`define L_PRED 91:91
 `define K_KMAX 118:103

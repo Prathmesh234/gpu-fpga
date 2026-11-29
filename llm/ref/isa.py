@@ -111,11 +111,24 @@ SETH_FIELDS = {"hs_scr": (118, 106), "hs_xb": (105, 93), "hs_sd": (92, 72), "kvs
 #   the loop exits. POS-relative fields use POS + K; inside the loop TOK is
 #   the token of position POS + K. Outside a LOOPK, K = BATCH - 1 (the last
 #   position of the batch). May nest inside LOOP and LOOPL.
+# LOOPK pred=1: K starts at max(0, PLEN-1-POS) - inside the prompt only the
+#   batch's last position predicts anything; during generation every position
+#   (the current token and the drafts) does.
+# MXU argmax: inside a LOOPK the result is merged into position K's best
+#   (strictly greater key wins, so the first maximum in row order is kept);
+#   with head_h the row index is offset by H*hs_scr (lm_head in row chunks);
+#   a ring-mode argmax also adds `rstride` (unused for ring reads) to the index.
+# Speculative verification: in generation, a run covers the current token
+#   plus the host's drafts (BATCH = 1 + ndrafts). END accepts the longest
+#   prefix of drafts that equal the chip's own argmax at the previous
+#   position, emits those drafts and the argmax after them, and advances POS
+#   by the number of emitted tokens.
 # SETK kmax: the largest prefill batch the program supports (default 1).
 #   Each run starts with BATCH = min(KMAX, PLEN - POS) while inside the prompt,
 #   else 1; END advances POS by BATCH. SKIP_PROMPT skips while
 #   POS + BATCH < PLEN (no lm_head unless the batch holds the last prompt token).
-LOOP_FIELDS = {"count": (118, 103), "len": (102, 93), "rw": (92, 92)}   # rw: LOOPK rewinds the ring
+LOOP_FIELDS = {"count": (118, 103), "len": (102, 93), "rw": (92, 92),    # rw: LOOPK rewinds the ring
+               "pred": (91, 91)}  # pred: LOOPK starts at the first position whose next token is needed
 SETK_FIELDS = {"kmax": (118, 103)}
 
 

@@ -108,7 +108,11 @@ class Machine:
             for r in range(1, rows):
                 if keys[r] > keys[best]:
                     best = r
-            self.samp = best
+            gidx = best + (h_scr if d["head_h"] else 0) + (d["rstride"] if d["base"] == isa.RING else 0)
+            k = self.cur_K
+            if self.best[k] is None or keys[best] > self.best[k][0]:
+                self.best[k] = (keys[best], gidx)
+            self.samp = self.best[k][1]
         else:
             addr = (out + np.arange(rows)) & 0x1FFF
             if d["accum"]:
@@ -169,33 +173,46 @@ class Machine:
             raise ValueError(f"DMA mode {mode}")
 
     # ------------------------------------------------------------------ run
-    def run(self, prompt, ngen, max_steps=10**8, trace=None):
-        """Generate ngen tokens after `prompt`. Each run of the program covers
-        BATCH positions (prefill batches while in the prompt, see isa.py)."""
+    def run(self, prompt, ngen, max_steps=10**8, trace=None, drafts=None):
+        """Generate ngen tokens after `prompt`. A run of the program covers
+        BATCH positions: prefill batches inside the prompt; in generation the
+        current token plus up to KMAX-1 drafts from drafts(seq) (speculative
+        verification, see isa.py)."""
         prog = [isa.decode(w) for w in self.imem]
         plen = len(prompt)
         pos, emitted = 0, 0
-        seq = list(prompt)                   # tokens known so far (prompt + generated)
-        self.samp = 0
+        seq = list(prompt)                   # accepted tokens
         out = []
         hs_scr = hs_xb = hs_sd = kvshift = ls_sd = ks_sd = 0
         kmax = 1
+        self.runs = 0
         while True:
-            batch = min(kmax, plen - pos) if pos < plen else 1
-            if self.feed is not None:
-                parts = [np.asarray(a, dtype=np.uint32) for a in self.feed(pos, seq[pos:pos + batch], plen)]
-                self.ring = np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint32)
-                self.ring_rd = 0
+            def plan(kmax):
+                if pos < plen:
+                    b = min(kmax, plen - pos)
+                    return b, seq[pos:pos + b], []
+                d = list(drafts(seq))[:kmax - 1] if drafts else []
+                return 1 + len(d), [seq[pos]] + d, d
+            batch, run_toks, dr = plan(kmax)
+            self.best = [None] * max(batch, 1)
+
+            def refeed():
+                if self.feed is not None:
+                    parts = [np.asarray(a, dtype=np.uint32) for a in self.feed(pos, run_toks, plen)]
+                    self.ring = np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint32)
+                    self.ring_rd = 0
+            refeed()
             pc, H, L = 0, 0, 0
             in_loop, lp_start, lp_end, lp_count = False, 0, 0, 0
             in_loopl, ll_start, ll_end, ll_count = False, 0, 0, 0
-            in_loopk, lk_start, lk_end, lk_rw, lk_mark = False, 0, 0, 0, 0
+            in_loopk, lk_start, lk_end, lk_rw, lk_mark, lk_k0 = False, 0, 0, 0, 0, 0
             K = batch - 1                    # outside a LOOPK: the batch's last position
             while True:
                 d = prog[pc]
                 op = d["op"]
                 pe = pos + K                 # effective position
-                tk = seq[pe] if pe < len(seq) else seq[-1]
+                tk = run_toks[K] if K < len(run_toks) else seq[-1]
+                self.cur_K = K
                 h_scr = (H * hs_scr) & 0x1FFF
                 h_xb = (H * hs_xb) & 0x1FFF
                 h_sd = ((((H >> kvshift) & 0x1FFF) * hs_sd) + (L & 0x1FFF) * ls_sd) & 0x1FFFFF
@@ -212,15 +229,12 @@ class Machine:
                             self.sreg[d["r"]] = d["imm"]
                     elif op == isa.OP_SETK:
                         kmax = max(1, d["kmax"])
-                        if pc == 0 and pos < plen and min(kmax, plen - pos) != batch:
-                            # the batch size is decided when SETK (the first
-                            # instruction) runs: restart this run with it
-                            batch = min(kmax, plen - pos)
-                            if self.feed is not None:
-                                parts = [np.asarray(a, dtype=np.uint32)
-                                         for a in self.feed(pos, seq[pos:pos + batch], plen)]
-                                self.ring = np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint32)
-                                self.ring_rd = 0
+                        if pc == 0:
+                            nb, nt, ndr = plan(kmax)
+                            if nb != batch:
+                                batch, run_toks, dr = nb, nt, ndr
+                                self.best = [None] * batch
+                                refeed()
                             K = batch - 1
                     elif op == isa.OP_SETH:
                         hs_scr, hs_xb, hs_sd, kvshift = d["hs_scr"], d["hs_xb"], d["hs_sd"], d["kvshift"]
@@ -237,7 +251,8 @@ class Machine:
                         continue
                     elif op == isa.OP_LOOPK:
                         in_loopk = d["len"] != 0
-                        K, lk_start, lk_end, lk_rw, lk_mark = 0, pc + 1, pc + d["len"], d["rw"], self.ring_rd
+                        lk_k0 = max(0, plen - 1 - pos) if d["pred"] else 0
+                        K, lk_start, lk_end, lk_rw, lk_mark = lk_k0, pc + 1, pc + d["len"], d["rw"], self.ring_rd
                         pc += 1
                         continue
                     elif op == isa.OP_VOP:
@@ -289,15 +304,26 @@ class Machine:
                 max_steps -= 1
                 if max_steps <= 0:
                     raise RuntimeError("step limit")
-            # END: the batch's positions are done
+            # END
+            self.runs += 1
             if self.feed is not None and self.ring_rd != len(self.ring):
                 raise RuntimeError(f"stream not fully consumed: {self.ring_rd} of {len(self.ring)}")
-            pos += batch
-            if pos < plen:
-                continue                     # still inside the prompt
-            tok = self.samp
-            out.append(tok)
-            seq.append(tok)
-            emitted += 1
+            if pos + batch < plen:
+                pos += batch                 # still inside the prompt
+                continue
+            preds = [b[1] if b is not None else 0 for b in self.best]
+            if pos < plen:                   # the batch that finishes the prompt
+                new = [preds[batch - 1]]
+                pos += batch
+            else:                            # generation: verify the drafts
+                acc = 0
+                while acc < len(dr) and preds[acc] == dr[acc]:
+                    acc += 1
+                new = dr[:acc] + [preds[acc]]
+                pos += acc + 1
+            for t in new:
+                out.append(t)
+                seq.append(t)
+                emitted += 1
             if emitted >= ngen:
-                return out
+                return out[:ngen]
