@@ -178,35 +178,37 @@ def main():
     sys.stdout.flush()
     pos, plen = 0, len(ptoks)
     runs = 0
+    emit_runs = 0          # runs sent that emit tokens (the one finishing the prompt, then every generation run)
     while len(seq_toks) - plen < ngen:
         drafts = []
         if pos < plen:
             batch = min(kmax, plen - pos)                      # same rule as the chip
             run_toks = seq_toks[pos:pos + batch]
         else:
-            # wait for the previous run's tokens (all of them, in speculative mode)
+            # the previous run's tokens decide this run's position and drafts
             with b.lock:
-                if spec:
-                    while b.runs_done < runs - (1 if plen > kmax else 0) - (plen - 1) // kmax:
+                if spec:   # every token-emitting run ends with a 0xFFFE marker
+                    while b.runs_done < emit_runs and not b.done:
                         b.lock.wait(0.5)
-                    pass
-                need = len(seq_toks) - plen + 1
-                while len(b.tokens) < need and not b.done:
-                    b.lock.wait(0.5)
+                else:      # one token per run
+                    while len(b.tokens) < len(seq_toks) - plen + 1 and not b.done:
+                        b.lock.wait(0.5)
                 new = b.tokens[len(seq_toks) - plen:]
-            if b.done and not new:
+            if not new:
                 break
             seq_toks += new
             sys.stdout.write(sp.decode(seq_toks[1:])[len(sp.decode(seq_toks[1:-len(new)])):])
             sys.stdout.flush()
-            pos = len(seq_toks) - 1
             if len(seq_toks) - plen >= ngen:
                 break
+            pos = len(seq_toks) - 1                            # the newest token is this run's current token
             if spec:
                 drafts = lookup_drafts(seq_toks, kmax - 1)[:max(0, seq - len(seq_toks))]
                 b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
             batch = 1 + len(drafts)
             run_toks = [seq_toks[pos]] + drafts
+        if pos >= plen or pos + batch >= plen:
+            emit_runs += 1
         for seg in plan.segments(pos, run_toks, plen):
             for n, cmd in seg.cmds:
                 with b.lock:
