@@ -180,11 +180,13 @@ def main():
     draft_name = a[a.index("--draft") + 1] if "--draft" in a else None   # host draft model (else prompt lookup)
     lm_chunk = int(a[a.index("--lmchunk") + 1]) if "--lmchunk" in a else (512 if spec else None)
     ochunk = int(a[a.index("--ochunk") + 1]) if "--ochunk" in a else None
+    cls_quant = a[a.index("--cls") + 1] if "--cls" in a else "absmax"     # classifier: absmax | mse | gptq-mse
     import bitnet
     model = bitnet.Bitnet(which)
     sp = bitnet.sp_tokenizer()
     ptoks = [bitnet.BOS] + sp.encode(prompt)
-    prog = BitnetProgram(model, max_seq=seq, kmax=kmax, chunk=chunk, o_chunk=ochunk, lm_chunk=lm_chunk)
+    prog = BitnetProgram(model, max_seq=seq, kmax=kmax, chunk=chunk, o_chunk=ochunk, lm_chunk=lm_chunk,
+                         cls_quant=cls_quant)
     drafter = DraftModel(draft_name, seq + kmax) if draft_name else None
     plan = StreamPlan(prog)
     print(f"layout: ring {prog.ring_size} words @ {prog.ring_base}, kv @ {prog.kv_base}, slots {prog.slots} x{kmax}, "
@@ -220,9 +222,17 @@ def main():
     emit_runs = 0          # runs sent that emit tokens (the one finishing the prompt, then every generation run)
     while len(seq_toks) - plen < ngen:
         drafts = []
-        if pos < plen:
-            batch = min(kmax, plen - pos)                      # same rule as the chip
-            run_toks = seq_toks[pos:pos + batch]
+        if pos < plen:                                         # same rules as the chip
+            left = plen - pos
+            if spec and left <= kmax:
+                # the run that ends the prompt also carries drafts after the prompt
+                k = min(kmax - left, max(0, seq - plen))
+                drafts = drafter.propose(seq_toks, k) if drafter else lookup_drafts(seq_toks, k)
+                b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
+                run_toks = seq_toks[pos:plen] + drafts
+            else:
+                run_toks = seq_toks[pos:pos + min(kmax, left)]
+            batch = len(run_toks)
         else:
             # the previous run's tokens decide this run's position and drafts
             with b.lock:

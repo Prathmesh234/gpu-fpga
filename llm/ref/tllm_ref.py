@@ -177,7 +177,8 @@ class Machine:
         """Generate ngen tokens after `prompt`. A run of the program covers
         BATCH positions: prefill batches inside the prompt; in generation the
         current token plus up to KMAX-1 drafts from drafts(seq) (speculative
-        verification, see isa.py)."""
+        verification, see isa.py). With drafts, the run that ends the prompt
+        also carries up to KMAX - (prompt tokens left) drafts after them."""
         prog = [isa.decode(w) for w in self.imem]
         plen = len(prompt)
         pos, emitted = 0, 0
@@ -187,13 +188,21 @@ class Machine:
         kmax = 1
         self.runs = 0
         while True:
-            run_drafts = list(drafts(seq)) if (drafts and pos >= plen) else []   # asked once per run
+            run_drafts = []        # asked at most once per run, when a token-emitting run is planned
+
+            def get_drafts():
+                if not run_drafts and drafts:
+                    run_drafts.append(list(drafts(seq)))
+                return run_drafts[0] if run_drafts else []
 
             def plan(kmax):
                 if pos < plen:
-                    b = min(kmax, plen - pos)
-                    return b, seq[pos:pos + b], []
-                d = run_drafts[:kmax - 1]
+                    left = plen - pos
+                    if left > kmax:                  # prefill batch inside the prompt
+                        return kmax, seq[pos:pos + kmax], []
+                    d = get_drafts()[:kmax - left]   # the run that ends the prompt
+                    return left + len(d), seq[pos:plen] + d, d
+                d = get_drafts()[:kmax - 1]
                 return 1 + len(d), [seq[pos]] + d, d
             batch, run_toks, dr = plan(kmax)
             self.best = [None] * max(batch, 1)
@@ -314,15 +323,15 @@ class Machine:
                 pos += batch                 # still inside the prompt
                 continue
             preds = [b[1] if b is not None else 0 for b in self.best]
-            if pos < plen:                   # the batch that finishes the prompt
-                new = [preds[batch - 1]]
-                pos += batch
-            else:                            # generation: verify the drafts
-                acc = 0
-                while acc < len(dr) and preds[acc] == dr[acc]:
-                    acc += 1
-                new = dr[:acc] + [preds[acc]]
-                pos += acc + 1
+            # verify the drafts after the current token (the prompt's last token in
+            # the run that ends the prompt, at batch index aoff; else index 0)
+            cur = plen - 1 if pos < plen else pos
+            aoff = cur - pos
+            acc = 0
+            while acc < len(dr) and aoff + acc + 1 < batch and preds[aoff + acc] == dr[acc]:
+                acc += 1
+            new = dr[:acc] + [preds[aoff + acc]]
+            pos = cur + acc + 1
             for t in new:
                 out.append(t)
                 seq.append(t)

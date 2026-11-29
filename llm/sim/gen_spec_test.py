@@ -1,8 +1,9 @@
 """Speculative-verification system test: the tiny BitNet-shaped model with a
 spec-capable program (kmax 4, chunked lm_head); drafts = 2 correct tokens + 1
-wrong one, so runs accept partially. Writes the host conversation for
-sim/tb_ring.sv: Q, V 1, G, then per run (W n = wait until n tokens arrived)
-D drafts + T commands.
+wrong one, so runs accept partially - including the run that ends the
+prompt, which carries drafts after the prompt's last token. Writes the host
+conversation for sim/tb_ring.sv: Q, V 1, G, then per token-emitting run
+(W n = wait until n tokens arrived) D drafts + T commands.
   python3 llm/sim/gen_spec_test.py [ngen]"""
 import os, struct, sys
 import numpy as np
@@ -47,7 +48,15 @@ recs = [("raw", b"Q" + struct.pack("<I", prog.ring_base)[:3] + bytes([ring_lg]))
 pos, plen, seq, li = 0, len(prompt), list(prompt), 0
 while True:
     if pos < plen:
-        b = min(kmax, plen - pos); rt = seq[pos:pos + b]
+        left = plen - pos
+        if left > kmax:                          # prefill batch
+            b = kmax; rt = seq[pos:pos + b]; d = []
+        else:                                    # the run that ends the prompt carries drafts
+            nlen, d = log[li]; li += 1
+            assert nlen == len(seq), (nlen, len(seq))
+            d = d[:kmax - left]
+            recs.append(("raw", b"D" + bytes([len(d)]) + struct.pack(f"<{len(d)}H", *d)))
+            rt = seq[pos:plen] + d; b = len(rt)
     else:
         if len(seq) - plen >= ngen: break
         nlen, d = log[li]; li += 1
@@ -60,12 +69,10 @@ while True:
         recs.append(("raw", cmd))
     if pos + b < plen:
         pos += b; continue
-    if pos < plen:
-        seq.append(truth[len(seq)]); pos += b
-    else:
-        acc = 0
-        while acc < len(d) and d[acc] == truth[len(seq) + acc]: acc += 1
-        seq += truth[len(seq):len(seq) + acc + 1]; pos += acc + 1
+    cur = plen - 1 if pos < plen else pos        # the run's current token
+    acc = 0
+    while acc < len(d) and d[acc] == truth[len(seq) + acc]: acc += 1
+    seq += truth[len(seq):len(seq) + acc + 1]; pos = cur + acc + 1
 with open(f"{out}/stream.hex", "w") as f:
     for kind, r in recs:
         if kind == "wait":

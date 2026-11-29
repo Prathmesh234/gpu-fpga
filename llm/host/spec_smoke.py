@@ -51,12 +51,24 @@ def main():
     assert b.p.read_exact(1, 1.0) == b"v"
     threading.Thread(target=b.reader, daemon=True).start()
     b.p.write(b"G" + struct.pack("<HH", len(prompt), ngen) + struct.pack(f"<{len(prompt)}H", *prompt))
+    def propose(n, k):
+        """Drafts for the n tokens so far: the true continuation, 2 right + 1 wrong, or none."""
+        if mode == "oracle":
+            return truth[n:n + k]
+        if mode == "half":
+            return (truth[n:n + 2] + [0])[:k]
+        return []
     seq, pos, plen, sent, runs, emit_runs, t0 = list(prompt), 0, len(prompt), 0, 0, 0, time.time()
     while len(seq) - plen < ngen:
         drafts = []
         if pos < plen:
-            batch = min(kmax, plen - pos)
-            run_toks = seq[pos:pos + batch]
+            left = plen - pos
+            run_toks = seq[pos:pos + min(kmax, left)]
+            if left <= kmax:                 # the run that ends the prompt carries drafts too
+                drafts = propose(len(seq), kmax - left)[:max(0, S - plen)]
+                b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
+                run_toks = seq[pos:plen] + drafts
+            batch = len(run_toks)
         else:
             with b.lock:
                 while b.runs_done < emit_runs and not b.done:
@@ -68,11 +80,7 @@ def main():
             if len(seq) - plen >= ngen:
                 break
             pos = len(seq) - 1
-            if mode == "oracle":
-                drafts = truth[len(seq):len(seq) + kmax - 1]
-            elif mode == "half":
-                drafts = (truth[len(seq):len(seq) + 2] + [0])[:kmax - 1]
-            drafts = drafts[:max(0, S - len(seq))]
+            drafts = propose(len(seq), kmax - 1)[:max(0, S - len(seq))]
             b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
             batch, run_toks = 1 + len(drafts), [seq[pos]] + drafts
         if pos >= plen or pos + batch >= plen:
