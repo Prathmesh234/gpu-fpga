@@ -61,7 +61,7 @@ class StreamPlan:
     def __init__(self, prog):
         self.prog = prog
         t0 = time.time()
-        segs = prog.segments(pos=0, tok=0, plen=1)          # with the lm_head tail
+        segs = prog.segments(0, [0], 1)                      # one position, with the lm_head tail
         self.emb_kind = segs[0][1]
         n_tail = 2                                           # final norm, lm_head
         self.body = [Packed(w, k) for w, k in segs[1:-n_tail]]

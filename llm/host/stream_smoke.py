@@ -22,13 +22,14 @@ from tllm import Board as RBoard  # noqa: E402
 
 
 def main():
+    kmax = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     model = g.tiny_model()
-    prog = BitnetProgram(model, max_seq=16, chunk=64)
+    prog = BitnetProgram(model, max_seq=16, chunk=64, kmax=kmax, o_chunk=32 if kmax > 1 else None)
     rng = np.random.default_rng(99)
     q, sc = quant_rows(rng.normal(0, 1, size=(model.cfg.vocab_size, model.cfg.hidden)).astype(np.float32),
                        prog.cls_fmt)
     prog.cls_words, _ = pack_rows(q, prog.cls_fmt, sc)
-    prompt, ngen = [1, 7, 20], 10
+    prompt, ngen = [1, 7, 20, 5, 9], 10
     ref = machine(prog, VpuRef()).run(prompt, ngen)
     plan = StreamPlan(prog)
     b = Board()
@@ -43,25 +44,28 @@ def main():
     th.start()
     b.p.write(b"G" + struct.pack("<HH", len(prompt), ngen) + struct.pack(f"<{len(prompt)}H", *prompt))
     seq, sent, t0 = list(prompt), 0, time.time()
-    for pos in range(len(prompt) + ngen - 1):
-        if pos >= len(prompt):
+    pos, plen = 0, len(prompt)
+    while pos < plen + ngen - 1:
+        batch = min(kmax, plen - pos) if pos < plen else 1
+        if pos >= plen:
             with b.lock:
-                while len(b.tokens) < pos - len(prompt) + 1:
+                while len(b.tokens) < pos - plen + 1:
                     b.lock.wait(1.0)
-            seq.append(b.tokens[pos - len(prompt)])
-        for seg in plan.segments(pos, seq[pos], len(prompt)):
+            seq.append(b.tokens[pos - plen])
+        for seg in plan.segments(pos, seq[pos:pos + batch], plen):
             for n, cmd in seg.cmds:
                 with b.lock:
                     while sent + n > b.credit + prog.ring_size - 8192:
                         b.lock.wait(0.5)
                 b.p.write(cmd)
                 sent += n
+        pos += batch
     with b.lock:
         while not b.done:
             b.lock.wait(1.0)
     print("board:", b.tokens)
     print("ref  :", ref)
-    print(f"{'MATCH' if b.tokens == ref else 'MISMATCH'}; {sent} ring words in {time.time() - t0:.2f}s")
+    print(f"kmax {kmax}: {'MATCH' if b.tokens == ref else 'MISMATCH'}; {sent} ring words sent in {time.time() - t0:.2f}s")
 
 
 if __name__ == "__main__":

@@ -92,7 +92,7 @@ class Board:
                     on_token(tok)
         raise TimeoutError(f"generation timed out after {len(out)} tokens")
 
-    def stats(self, mhz=72):
+    def stats(self, mhz=54):
         self.p.write(b"S")
         r = self.p.read_exact(16, 2.0)
         tot, vpu, mxu, dma = struct.unpack("<4I", r)

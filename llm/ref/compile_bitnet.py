@@ -57,7 +57,7 @@ def t2_matrix(q):
 
 
 class BitnetProgram:
-    def __init__(self, model, max_seq=64, chunk=512, cls_fmt=isa.FMT_I4, kmax=1):
+    def __init__(self, model, max_seq=64, chunk=512, cls_fmt=isa.FMT_I4, kmax=1, o_chunk=None):
         cfg = model.cfg
         self.model, self.cfg = model, cfg
         D, I, nl, nh, hd = cfg.hidden, cfg.intermediate, cfg.n_layers, cfg.n_heads, cfg.head_size
@@ -69,6 +69,10 @@ class BitnetProgram:
         self.D, self.I, self.nl, self.nh, self.hd, self.V, self.S, self.C, self.nch = D, I, nl, nh, hd, V, S, chunk, nch
         self.cls_fmt = cls_fmt
         self.kmax = kmax
+        # prefill re-reads each weight chunk once per batch position, so every
+        # chunk inside a LOOPK must fit in the ring: o_proj goes in row chunks
+        self.OC = o_chunk or cfg.hidden
+        assert cfg.hidden % self.OC == 0
 
         # ---------------- resident SDRAM image ----------------
         sd = Alloc(1 << 21)
@@ -518,16 +522,24 @@ class BitnetProgram:
             loop(isa.OP_LOOP, nh, head)
             seth()
 
-            def oproj():
+            def innernorm():
                 slot_load(SO, OUT, D)
                 rmsnorm(OUT, OUT)                                       # inner_attn_ln
-                quant(OUT, D, X0)
-                vec("SUM", 0, CONST + 3, 1, r=7)
-                ring_mxu(D, D // 16, OUT, scale=4)
-                slot_load(SX, X, D)
-                vec("ADD", X, X, D, b=OUT)
-                slot_store(SX, X, D)
-            loop(isa.OP_LOOPK, 0, oproj, rw=1)
+                slot_store(SO, OUT, D)
+            loop(isa.OP_LOOPK, 0, innernorm, rw=1)
+            OC = self.OC
+
+            def ochunk():
+                def pos_k():
+                    slot_load(SO, OUT, D)
+                    quant(OUT, D, X0)
+                    vec("SUM", 0, CONST + 3, 1, r=7)
+                    ring_mxu(OC, D // 16, OUT, scale=4)                 # rows H*OC .. of o_proj
+                    E(isa.OP_DMA, mode=isa.DMA_LOAD, base=sl + SX, base_k=1, t_is_h=1, tstride=OC, local=X, n=OC)
+                    vec("ADD", X, X, OC, b=OUT)
+                    E(isa.OP_DMA, mode=isa.DMA_STORE, base=sl + SX, base_k=1, t_is_h=1, tstride=OC, local=X, n=OC)
+                loop(isa.OP_LOOPK, 0, pos_k, rw=1)
+            loop(isa.OP_LOOP, D // OC, ochunk)
 
             def postnorm():
                 slot_load(SX, X, D)
