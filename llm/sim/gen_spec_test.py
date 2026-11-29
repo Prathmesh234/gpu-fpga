@@ -12,16 +12,23 @@ sys.path.insert(0, here); sys.path.insert(0, os.path.join(here, "..", "ref"))
 import gen_ring_test as g
 from compile_bitnet import BitnetProgram, machine
 from compile_llama import image_to_array, quant_rows, pack_rows
+import isa
 from vpu_ref import VpuRef
 
-ngen = int(sys.argv[1]) if len(sys.argv) > 1 else 8
+ngen = int(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else 8
+SPLIT = int(sys.argv[sys.argv.index("--split") + 1]) if "--split" in sys.argv else 0   # int8 classifier rows
 S, kmax, ring_lg = 24, 4, 13
 model = g.tiny_model()
 def build():
-    prog = BitnetProgram(model, max_seq=S, chunk=64, kmax=kmax, o_chunk=32, lm_chunk=20)
+    prog = BitnetProgram(model, max_seq=S, chunk=64, kmax=kmax, o_chunk=32, lm_chunk=20, cls_split=SPLIT)
     rng = np.random.default_rng(99)
-    q, sc = quant_rows(rng.normal(0, 1, size=(model.cfg.vocab_size, model.cfg.hidden)).astype(np.float32), prog.cls_fmt)
-    prog.cls_words, _ = pack_rows(q, prog.cls_fmt, sc)
+    w = rng.normal(0, 1, size=(model.cfg.vocab_size, model.cfg.hidden)).astype(np.float32)
+    q, sc = quant_rows(w, prog.cls_fmt)
+    if SPLIT:       # the first SPLIT rows as full-range int8
+        q8, s8 = quant_rows(w, isa.FMT_I8)
+        prog.set_cls_rows(q, sc, q8, s8)
+    else:
+        prog.cls_words, _ = pack_rows(q, prog.cls_fmt, sc)
     prog.ring_size = 1 << ring_lg
     return prog
 prompt = [1, 7, 20, 5, 9]
@@ -83,5 +90,5 @@ with open(f"{out}/stream.hex", "w") as f:
         f.write(" ".join(f"{x:02x}" for x in r) + "\n")
 # the chip may emit a few tokens past ngen in its last run; expect the first ngen
 open(f"{out}/expect.hex", "w").write(f"{ngen:04x}\n" + "".join(f"{t:04x}\n" for t in toks))
-print(f"prompt {prompt} -> {toks}; {m.runs} runs (plain decoding would need {1 + ngen - 1 + 1}); "
+print(f"classifier sections {prog.cls_parts}; prompt {prompt} -> {toks}; {m.runs} runs (plain decoding would need {1 + ngen - 1 + 1}); "
       f"{len(prog.prog)} instructions; {sum(1 for k, _ in recs if k == 'raw')} records")

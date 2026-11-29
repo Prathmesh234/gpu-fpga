@@ -58,8 +58,9 @@ def t2_matrix(q):
 
 class BitnetProgram:
     def __init__(self, model, max_seq=64, chunk=512, cls_fmt=isa.FMT_I4, kmax=1, o_chunk=None, lm_chunk=None,
-                 cls_quant="absmax"):
+                 cls_quant="absmax", cls_split=0):
         cfg = model.cfg
+        assert 1 <= kmax <= 8, "the chip keeps per-position state for at most 8 positions"
         self.model, self.cfg = model, cfg
         D, I, nl, nh, hd = cfg.hidden, cfg.intermediate, cfg.n_layers, cfg.n_heads, cfg.head_size
         V = cfg.vocab_size
@@ -159,7 +160,15 @@ class BitnetProgram:
             from cls_quant import classifier_rows
             qcls, scls = classifier_rows(model, "int4" if cls_fmt == isa.FMT_I4 else "int8", cls_quant)
         self.cls_quant = cls_quant
-        self.cls_words, self.cls_nw = pack_rows(qcls, cls_fmt, scls)
+        # classifier sections streamed in order, each (fmt, first row, rows): with
+        # cls_split = F the F lowest token ids (the most frequent BPE pieces) are
+        # int8 rows and the rest cls_fmt - most of int8's fidelity for ~13% of its
+        # extra bytes (models/head_eval.py); argmax merges across the sections.
+        F = cls_split if 0 < cls_split < cfg.vocab_size else 0
+        self.cls_parts = ([(isa.FMT_I8, 0, F), (cls_fmt, F, cfg.vocab_size - F)] if F
+                          else [(cls_fmt, 0, cfg.vocab_size)])
+        q8, s8 = quant_rows(model.embed[:F], isa.FMT_I8) if F else (None, None)
+        self.set_cls_rows(qcls, scls, q8, s8)
         self.embed = model.embed.astype(np.float32)
         if kmax > 1:
             self._program_prefill()
@@ -167,6 +176,20 @@ class BitnetProgram:
             self._program()
 
     # ------------------------------------------------------------------ stream
+    def set_cls_rows(self, q, s, q8=None, s8=None):
+        """(Re)pack the classifier into the sections' formats: q, s for every row
+        (the int4/cls_fmt values); q8, s8 for the int8 section's rows, if any."""
+        words, self.cls_nws = [], []
+        for fmt, r0, n in self.cls_parts:
+            if fmt == isa.FMT_I8 and q8 is not None and len(self.cls_parts) > 1:
+                w, nw = pack_rows(q8[r0:r0 + n], fmt, s8[r0:r0 + n])
+            else:
+                w, nw = pack_rows(q[r0:r0 + n], fmt, s[r0:r0 + n])
+            words.append(w)
+            self.cls_nws.append(nw)
+        self.cls_words = np.concatenate(words) if len(words) > 1 else words[0]
+        self.cls_nw = self.cls_nws[0]
+
     def segments(self, pos, toks, plen):
         """The host weight stream for one run (a batch of positions pos..), in
         program order, as (uint32 words, kind), kind 't2' (ternary, sent
@@ -363,10 +386,12 @@ class BitnetProgram:
                 vec("ADD", X, X, D, b=OUT)
             loop(isa.OP_LOOP, nch, chunk2)
         loop(isa.OP_LOOPL, nl, layer)
-        # final norm + lm_head (only where a token is sampled)
+        # final norm + lm_head (only where a token is sampled); one argmax MXU per
+        # classifier section, its first row id as the argmax offset (rstride)
         rmsnorm(X, OUT, skip=1)
         quant(OUT, D, X0, skip=1)
-        ring_mxu(V, self.cls_nw, 0, scale=4, rscale=0, fmt=self.cls_fmt, hdr=1, argmax=1, skip=1)
+        for (fmt, r0, n), nw in zip(self.cls_parts, self.cls_nws):
+            ring_mxu(n, nw, 0, scale=4, rscale=0, fmt=fmt, hdr=1, argmax=1, rstride=r0, skip=1)
         E(isa.OP_END)
         assert len(P) <= 1024, len(P)
         self.prog = P
@@ -604,7 +629,8 @@ class BitnetProgram:
             slot_load(SX, X, D, skip=1)
             rmsnorm(X, OUT, skip=1)
             quant(OUT, D, X0, skip=1)
-            ring_mxu(V, self.cls_nw, 0, scale=4, rscale=0, fmt=self.cls_fmt, hdr=1, argmax=1, skip=1)
+            for (fmt, r0, n), nw in zip(self.cls_parts, self.cls_nws):
+                ring_mxu(n, nw, 0, scale=4, rscale=0, fmt=fmt, hdr=1, argmax=1, rstride=r0, skip=1)
         else:
             # final norm + lm_head for every position that predicts a token: the
             # batch's last prompt position, or (generation) the current token and
@@ -615,20 +641,24 @@ class BitnetProgram:
                 rmsnorm(X, OUT, skip=1)
                 slot_store(SH, OUT, D, skip=1)
             loop(isa.OP_LOOPK, 0, fnorm, rw=1, pred=1, skip=1)
-            LC = self.LC
-            nlc, rem = V // LC, V % LC
-
-            def lm_pos(rows, off=0, head_h=0):
+            def lm_pos(rows, nw, fmt, off=0, head_h=0):
                 def pk():
                     slot_load(SH, OUT, D, skip=1)
                     quant(OUT, D, X0, skip=1)
-                    E(isa.OP_MXU, base=RING, rows=rows, rwords=self.cls_nw, fmt=self.cls_fmt, hdr=1, scale=4,
+                    E(isa.OP_MXU, base=RING, rows=rows, rwords=nw, fmt=fmt, hdr=1, scale=4,
                       rscale=0, xbase=X0 // 16, out=0, argmax=1, head_h=head_h, rstride=off, skip=1)
                 return pk
-            seth(hs_scr=LC)
-            loop(isa.OP_LOOP, nlc, lambda: loop(isa.OP_LOOPK, 0, lm_pos(LC, 0, 1), rw=1, pred=1, skip=1), skip=1)
-            if rem:
-                loop(isa.OP_LOOPK, 0, lm_pos(rem, nlc * LC, 0), rw=1, pred=1, skip=1)
+            nw_ref = self.cls_nws[-1]
+            for (fmt, r0, n), nw in zip(self.cls_parts, self.cls_nws):
+                # rows per chunk: the same ring words as an lm_chunk of the main section
+                LC = max(1, self.LC * nw_ref // nw)
+                nlc, rem = n // LC, n % LC
+                if nlc:
+                    seth(hs_scr=LC)
+                    loop(isa.OP_LOOP, nlc, lambda: loop(isa.OP_LOOPK, 0, lm_pos(LC, nw, fmt, r0, 1),
+                                                         rw=1, pred=1, skip=1), skip=1)
+                if rem:
+                    loop(isa.OP_LOOPK, 0, lm_pos(rem, nw, fmt, r0 + nlc * LC, 0), rw=1, pred=1, skip=1)
         E(isa.OP_END)
         assert len(P) <= 1024, len(P)
         self.prog = P

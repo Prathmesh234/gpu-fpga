@@ -181,12 +181,13 @@ def main():
     lm_chunk = int(a[a.index("--lmchunk") + 1]) if "--lmchunk" in a else (512 if spec else None)
     ochunk = int(a[a.index("--ochunk") + 1]) if "--ochunk" in a else None
     cls_quant = a[a.index("--cls") + 1] if "--cls" in a else "absmax"     # classifier: absmax | mse | gptq-mse
+    cls_split = int(a[a.index("--cls-split") + 1]) if "--cls-split" in a else 0   # int8 rows for ids < N
     import bitnet
     model = bitnet.Bitnet(which)
     sp = bitnet.sp_tokenizer()
     ptoks = [bitnet.BOS] + sp.encode(prompt)
     prog = BitnetProgram(model, max_seq=seq, kmax=kmax, chunk=chunk, o_chunk=ochunk, lm_chunk=lm_chunk,
-                         cls_quant=cls_quant)
+                         cls_quant=cls_quant, cls_split=cls_split)
     drafter = DraftModel(draft_name, seq + kmax) if draft_name else None
     plan = StreamPlan(prog)
     print(f"layout: ring {prog.ring_size} words @ {prog.ring_base}, kv @ {prog.kv_base}, slots {prog.slots} x{kmax}, "

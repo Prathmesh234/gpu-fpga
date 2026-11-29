@@ -1,5 +1,9 @@
 """BitNet in the TLLM system reference vs the numpy float/quant model.
-  python3 llm/ref/run_bitnet_ref.py [large|xl|3B] "<prompt>" [ngen] [--seq N] [--cls i4|i8]"""
+  python3 llm/ref/run_bitnet_ref.py [large|xl|3B] "<prompt>" [ngen] [--seq N] [--cls i4|i8]
+      [--kmax K] [--chunk C] [--ochunk O] [--lmchunk L] [--cls-quant absmax|mse|gptq-mse]
+      [--cls-split N] [--vpu ref]
+With the options host/tllm_stream.py was given (and --vpu ref, the bit-exact
+VPU model) the TLLM tokens are exactly what the board must produce."""
 import os, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here); sys.path.insert(0, os.path.join(here, "..", "models"))
@@ -16,21 +20,29 @@ prompt = a[1] if len(a) > 1 else "The capital of France is"
 ngen = int(a[2]) if len(a) > 2 and not a[2].startswith("--") else 8
 seq = int(a[a.index("--seq") + 1]) if "--seq" in a else 64
 cls = isa.FMT_I8 if "--cls" in a and a[a.index("--cls") + 1] == "i8" else isa.FMT_I4
+opt = lambda k, d: int(a[a.index(k) + 1]) if k in a else d
+kmax, chunk, ochunk, lmchunk = opt("--kmax", 1), opt("--chunk", 512), opt("--ochunk", None), opt("--lmchunk", None)
+cls_quant = a[a.index("--cls-quant") + 1] if "--cls-quant" in a else "absmax"
+cls_split = opt("--cls-split", 0)
+vpu_ref = "--vpu" in a and a[a.index("--vpu") + 1] == "ref"
 t0 = time.time()
 model = bitnet.Bitnet(which)
 sp = bitnet.sp_tokenizer()
 ptoks = [bitnet.BOS] + sp.encode(prompt)
 print(f"loaded {which} in {time.time()-t0:.0f}s; prompt {len(ptoks)} tokens")
 t0 = time.time()
-prog = BitnetProgram(model, max_seq=seq, cls_fmt=cls)
+prog = BitnetProgram(model, max_seq=seq, cls_fmt=cls, kmax=kmax, chunk=chunk, o_chunk=ochunk,
+                     lm_chunk=lmchunk, cls_quant=cls_quant, cls_split=cls_split)
 print(f"compiled: {len(prog.prog)} instructions, scratch {prog.scratch_top}, xbuf {prog.xbuf_top}, "
       f"ring {prog.ring_size*4/1e6:.2f} MB @ {prog.ring_base}, kv {prog.kv_base}; "
       f"{prog.words_per_token()*4/1e6:.1f} MB/token as T2 words ({time.time()-t0:.0f}s)")
-m = machine(prog, VpuNp())
+if vpu_ref:
+    from vpu_ref import VpuRef
+m = machine(prog, VpuRef() if vpu_ref else VpuNp())
 t0 = time.time()
 out = m.run(ptoks, ngen)
 dt = time.time() - t0
-print("TLLM :", repr(sp.decode(ptoks[1:] + out)), f"({dt:.0f}s)")
+print("TLLM :", repr(sp.decode(ptoks[1:] + out)), out, f"({dt:.0f}s)", flush=True)
 qm = bitnet.Bitnet(which, lm_head=WeightQuant(kind="int4" if cls == isa.FMT_I4 else "int8", group=None))
 ref = qm.generate(ptoks, ngen)[len(ptoks):]
 print("ref  :", repr(sp.decode(ptoks[1:] + ref)))
