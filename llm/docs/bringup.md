@@ -21,19 +21,31 @@ Facts about the Tang Nano 20K and the open-source flow that cost time to find.
 
 - nextpnr prints "Max frequency" twice; the second (post-route) is the real
   one. DSP (multiplier) paths are not timed at all.
-- The chip runs at 54 MHz. A 72 MHz build passes post-route timing (110 MHz)
+- The chip ran at 54 MHz until 67.5 MHz was qualified (below). A 72 MHz build passes post-route timing (110 MHz)
   but computes wrong results on the board. The on-board unit tests
   (`scripts/board/unit_ops.py`) narrowed it down: every vector op, every MXU
   format and the DMA are bit-exact at 72 MHz; only the VPU's *scalar*
-  operations (SMUL, SADD, SUM, SUMSQ) fail, intermittently (1-3 of 28 tests
-  per run, ~40% of SMUL/SADD trials), always in bit 29 - an operand exponent
-  off by 2^6 - and only when SCRATCH holds data from an earlier DMA load.
-  Writing a SETS value through the same register and SDRAM path is clean,
-  so the fault is in how the VPU selects and latches its scalar operands
-  (AND-OR muxes over scalar registers, SCRATCH read data and feedback paths).
-  nextpnr times all of it as passing, so the true path likely involves block
-  RAM read data or a DSP, which the flow does not time. Open; 67.5 MHz is
-  being tried as the next step.
+  results (SMUL, SADD, SUM, SUMSQ) fail, always in bit 29 (an exponent off by
+  2^6), depending on the values: operands of magnitude ~1-4 fail about half
+  the time, operands near 100 never did, and the same trials fail whether
+  the op's unused SCRATCH addresses hold data or zeros. A value written with
+  SETS through the same scalar-register and SDRAM path is always clean, and
+  vector ops on the same fp32 units with the same value range are clean, so
+  the fault sits on the way into or out of the VPU's scalar result register
+  `r`. nextpnr does not list any VPU path as critical (its worst path is a
+  host_if -> MXU carry chain at 110 MHz), so the real delay is one the flow
+  does not model.
+- **67.5 MHz works** (PLL preset 67): 112/112 unit tests over four seeds,
+  80/80 scalar-stress trials, `make board-test`, stories260K and stories15M
+  bit-exact. SDRAM capture on the rising edge (RD_LAT 3; the falling edge
+  also passes the memtest), TX_GAP 1250 (~54 KB/s). It is the chip's clock
+  now (`make bitstream`, placement seed 3); `make bitstream54` builds the
+  54 MHz fallback.
+- A new netlist is a new placement, and nextpnr's timing report is not proof:
+  a 67.5 MHz build with a rewritten ternary unpacker (100 MHz post-route)
+  passed unit_ops and `scripts/board/ring_readback.py` but failed every
+  streamed test, while both placements of the current netlist (seeds 2 and 3)
+  pass all of them. A bitstream counts as good only after `make board-test`.
 - Placement, not timing, is the binding limit: nextpnr finds no legal
   placement above ~87-88% of the LUT positions (LUT4 + ALU). A different
   placement seed (`SEED=2`) sometimes helps near the wall

@@ -9,6 +9,7 @@
   --vocab K      keep only the K most frequent TinyStories tokens in the
                  classifier (studies/vocab_prune.py measures the cost)
   --noload       the image is already on the board: skip the upload
+  --mhz F        the bitstream's clock, for the on-chip timing (default 67.5)
   --check        also run the instruction-set simulator and compare tokens
                  (--vpu-ref: with the bit-exact VPU model, so every token must match)
 
@@ -86,7 +87,7 @@ def main():
 
     out, times, dt = b.generate(ptoks, ngen, on_token=show)
     print()
-    st = b.stats()
+    st = b.stats(float(a[a.index("--mhz") + 1]) if "--mhz" in a else 67.5)
     first = times[0] if times else 0
     rate = (len(out) - 1) / (times[-1] - times[0]) if len(out) > 1 else 0
     print(f"{len(out)} tokens in {dt:.2f}s: first token {first * 1e3:.0f} ms (prompt {len(ptoks)}), "

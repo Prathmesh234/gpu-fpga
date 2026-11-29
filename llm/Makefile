@@ -3,8 +3,8 @@
 #   make help          list the targets
 #   make test          everything that needs no board: Python tests + all RTL tests
 #   make test-quick    Python tests + the fast RTL unit tests (~2 min)
-#   make bitstream     the chip (54 MHz, 12.9 Mbaud link) -> build/tllm54.fs
-#   make flash         load build/tllm54.fs into the FPGA (SRAM, until power-off)
+#   make bitstream     the chip (67.5 MHz, 12.9 Mbaud link) -> build/tllm67.fs
+#   make flash         load build/tllm67.fs into the FPGA (SRAM, until power-off)
 #   make board-test    bit-exact checks on the board (needs the chip flashed)
 #
 # Tools: python venv in .venv (see README.md), iverilog/vvp, and the OSS CAD
@@ -24,7 +24,7 @@ SIM       := build/sim
 
 # The streamed-model tests share build/ring_t/, so tests never run in parallel.
 .NOTPARALLEL:
-.PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system \
+.PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system bitstream54 \
         sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd \
         sim-resident sim-streamed sim-prefill sim-spec sim-spec-split \
         isa bitstream flash board-test
@@ -112,11 +112,17 @@ sim-spec-split:                   # ... with the int8/int4 split classifier
 isa:                              # regenerate hw/rtl/include/isa_fields.svh from tllm/isa.py
 	$(PY) -m tllm.isa
 
+# 67.5 MHz (PLL preset 67): bit-exact on the board, +25% for resident models over
+# 54 MHz; 72 MHz fails (docs/bringup.md). bitstream54 is the conservative fallback.
+# SEED=3: the default placement seed finds no legal placement for this netlist.
 bitstream:
+	SEED=3 FREQ=68 bash hw/build.sh tllm_top tllm67 -set PLL_MHZ 67 -set RD_LAT 3 -set CAP_NEG 0 -set BAUD 12904800 -set TX_GAP 1250
+
+bitstream54:
 	FREQ=54 bash hw/build.sh tllm_top tllm54 -set PLL_MHZ 54 -set RD_LAT 3 -set CAP_NEG 1 -set BAUD 12904800
 
 flash:
-	. $(OSS) && openFPGALoader -b tangnano20k build/tllm54.fs
+	. $(OSS) && openFPGALoader -b tangnano20k build/tllm67.fs
 
 board-test:                       # every check compares the board with the bit-exact reference
 	$(PY) scripts/run_resident.py $(STORIES) $(TOKENIZER) "Once upon a time" 40 --check --vpu-ref
@@ -125,4 +131,5 @@ board-test:                       # every check compares the board with the bit-
 	$(PY) scripts/board/spec_smoke.py none
 	$(PY) scripts/board/spec_smoke.py half
 	$(PY) scripts/board/spec_smoke.py oracle
+	$(PY) scripts/board/ring_readback.py
 	$(PY) scripts/board/unit_ops.py

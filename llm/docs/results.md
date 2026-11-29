@@ -1,8 +1,10 @@
 # Results on the board
 
-All runs on the Tang Nano 20K at 54 MHz: the whole forward pass on the FPGA
-(embeddings, norms, RoPE, attention, softmax, FFN, classifier, greedy argmax);
-the host sends the prompt and, for streamed models, the weights and drafts.
+All runs on the Tang Nano 20K, at 54 MHz unless noted (the chip now runs at
+67.5 MHz; streamed models are link-bound and run the same at either). The
+FPGA computes the whole forward pass (embeddings, norms, RoPE, attention,
+softmax, FFN, classifier, greedy argmax); the host sends the prompt and, for
+streamed models, the weights and drafts.
 "Bit-exact" = every generated token equals the instruction-set simulator's
 (`tllm/iss/`, with the bit-exact VPU model) on the same program.
 
@@ -10,8 +12,8 @@ the host sends the prompt and, for streamed models, the weights and drafts.
 
 | model | params | where the weights live | result | speed |
 |-------|--------|------------------------|--------|-------|
-| stories260K | 0.26 M | SDRAM, int8 | 40/40 tokens bit-exact | 406 tok/s |
-| stories15M | 15 M | SDRAM, int4, 128 context | 100/100 bit-exact | 24.2 tok/s |
+| stories260K | 0.26 M | SDRAM, int8 | 40/40 tokens bit-exact | **542 tok/s at 67.5 MHz** (406 at 54 MHz) |
+| stories15M | 15 M | SDRAM, int4, 128 context | 100/100 (54 MHz) and 40/40 (67.5 MHz) bit-exact | **30.7 tok/s at 67.5 MHz** (24.2 at 54 MHz) |
 | tiny BitNet-shaped test model | — | streamed | bit-exact at kmax 1, 3, 4 with and without drafts | link-bound |
 | BitNet b1.58 large | 0.7 B | streamed from host RAM | bit-exact vs the reference | 125 s per weight pass |
 | **BitNet b1.58 3B** | **3.3 B** | streamed from host RAM | **20/20 and 25/25 tokens bit-exact** | **137 s/token** (factual prompt), 242 s/token (story) |
@@ -57,14 +59,28 @@ host). Pass-by-pass: docs/ablations/tokens_per_pass.md.
 The fp32 model prefers " Paris" by only 0.08 logits here; the chip's int8
 arithmetic picks " the" (docs/ablations/classifier.md).
 
-## Regression results of bitstream tllm54h
+## Regression results
 
-| test | result |
-|------|--------|
-| stories260K, 40 tokens, `--check --vpu-ref` | 40/40 bit-exact, 406 tok/s, upload at 1.2 MB/s |
-| tiny streamed model, kmax 1 / kmax 3 | bit-exact (0.25 s / 0.20 s) |
-| speculative smoke: no / half-right / oracle drafts | bit-exact; 17 / 7 / 5 passes for 16 tokens |
-| utilisation | 84.8% of LUT positions, 114 MHz post-route at 54 MHz |
+| test | tllm54h (54 MHz) | tllm67 (67.5 MHz, current) |
+|------|------------------|----------------------------|
+| stories260K, 40 tokens, `--check --vpu-ref` | 40/40 bit-exact, 406 tok/s | 40/40 bit-exact, 542 tok/s |
+| stories15M int4, `--check --vpu-ref` | 100/100, 24.2 tok/s | 40/40, 30.7 tok/s |
+| tiny streamed model, kmax 1 / kmax 3 | bit-exact | bit-exact |
+| speculative smoke: no / half-right / oracle drafts | bit-exact; 17 / 7 / 5 passes for 16 tokens | the same |
+| ring readback (raw and base-3) | - | 1000 + 1000 words exact |
+| unit ops (`scripts/board/unit_ops.py`) | 28/28 | 28/28 on 5 seeds; scalar stress 80/80 |
+| utilisation | 84.8% of LUT positions, 114 MHz post-route | 85.0%, 117 MHz post-route |
+
+## Clock: 54 -> 67.5 MHz
+
+The chip takes the same number of cycles per token at any clock, so resident
+models speed up by the clock ratio (1.25x); the host's steady-rate
+measurement shows 406 -> 542 tok/s for stories260K and 24.2 -> 30.7 tok/s for
+stories15M. Bring-up with `scripts/board/unit_ops.py`: at 67.5 MHz 112/112
+single-op tests (4 seeds) and 80/80 scalar-stress trials are bit-exact, and
+`make board-test` passes; at 72 MHz the VPU's scalar results fail
+intermittently (docs/bringup.md). Streamed models are link-bound and do not
+change.
 
 ## Resident models
 

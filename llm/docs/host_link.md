@@ -12,10 +12,10 @@ arrives over that UART.
 |------|--------|
 | macOS AppleUSBFTDI driver | refuses > 3 Mbaud (EINVAL from IOSSIOSPEED) |
 | libusb (pyusb), FTDI divisors | the bridge's real rates differ from the requested ones: "12M" = 12.905M, "8M" = 7.844M, divisor 1 + 1/8 = 10.001M (docs/ablations/link_rates.md) |
-| host -> FPGA at 12.905M | **1290 KB/s, lossless over 300 MB** (receiver at 54 MHz, 4.2 clocks per bit) |
+| host -> FPGA at 12.905M | **1290 KB/s, lossless over 300 MB** (receiver at 54 MHz, 4.2 clocks per bit; the chip now runs it at 67.5 MHz, 5.2 clocks per bit) |
 | host -> FPGA at "8M" (7.844M) | 784 KB/s, lossless (the previous link) |
 | host -> FPGA at 3M (macOS driver) | 270 KB/s, needs <= 64-byte paced writes |
-| FPGA -> host | lossless only at <= 1 byte / 1000 clocks (54 KB/s at 54 MHz), at any rate: a limit of the bridge |
+| FPGA -> host | lossless only at <= ~54 KB/s (one byte per 1000 clocks at 54 MHz, `TX_GAP 1250` at 67.5 MHz), at any rate: a limit of the bridge |
 | round trip (1 byte) | 1.1 ms minimum, 6.0 ms median |
 
 Consequences for the design: weight streaming is capped at 1.29 MB/s, so a

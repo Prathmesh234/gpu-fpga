@@ -32,12 +32,15 @@ models (+37% for stories15M round-to-nearest), so stories15M at int8 with a
 classifier pruned to the 4096 most frequent TinyStories ids (`--vocab 4096`)
 is the better trade: +0.45%, and it fits (docs/ablations/model_sizes.md).
 
-## Results on the board (54 MHz)
+## Results on the board
 
-| model | result | speed |
-|-------|--------|-------|
-| stories260K | 40/40 tokens bit-exact vs the reference | 406 tok/s |
-| stories15M | 100/100 tokens bit-exact | 24.2 tok/s |
+| model | result | 54 MHz | 67.5 MHz (current) |
+|-------|--------|--------|--------------------|
+| stories260K | 40/40 tokens bit-exact vs the reference | 406 tok/s | 542 tok/s |
+| stories15M | 100/100 (54 MHz), 40/40 (67.5 MHz) tokens bit-exact | 24.2 tok/s | 30.7 tok/s |
+
+The cycles per token do not depend on the clock, so the speed scales with it
+(x1.25 measured for the x1.25 clock).
 
 stories260K: "Once upon a time, there was a little girl named Lily. She loved
 to play outside in the park. One day, she saw a big, red ball."

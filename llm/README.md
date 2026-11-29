@@ -9,8 +9,8 @@ bit-exact against its reference model:
 > second largest city in Europe. It is the**
 
 20 tokens in 5 weight passes on the board (docs/results.md). Smaller models
-run entirely on the chip: llama2.c stories260K at 406 tokens/s, stories15M at
-24 tokens/s.
+run entirely on the chip: llama2.c stories260K at 542 tokens/s, stories15M at
+31 tokens/s (67.5 MHz).
 
 ## How it works
 

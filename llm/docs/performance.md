@@ -2,7 +2,7 @@
 
 Two measured bandwidths decide everything:
 
-- **SDRAM**: one 32-bit word per clock - 216 MB/s at the chip's 54 MHz
+- **SDRAM**: one 32-bit word per clock - 270 MB/s at the chip's 67.5 MHz
   (278 MB/s measured at 72 MHz, docs/ablations/sdram_clock.md);
 - **host -> FPGA link**: 1.29 MB/s (12.9 Mbaud, docs/ablations/link_rates.md).
 
@@ -14,8 +14,8 @@ VPU's work (~25% for small models).
 
 | model | regime | bytes per token or pass | bound | measured |
 |-------|--------|-------------------------|-------|----------|
-| stories260K int8 | resident | 273 KB/token | SDRAM + VPU | 406 tok/s |
-| stories15M int4 | resident | 7.8 MB/token | SDRAM | 24.2 tok/s |
+| stories260K int8 | resident | 273 KB/token | SDRAM + VPU | 542 tok/s (406 at 54 MHz) |
+| stories15M int4 | resident | 7.8 MB/token | SDRAM | 30.7 tok/s (24.2 at 54 MHz) |
 | BitNet-large | streamed | 161.4 MB/pass | link | 125 s per pass |
 | BitNet 3B | streamed | 704.2 MB/pass | link | 549 s per pass; 137 s/token with xl drafts |
 
@@ -24,7 +24,7 @@ VPU's work (~25% for small models).
 | component | time per pass | share |
 |-----------|---------------|-------|
 | link: 704 MB at 1.29 MB/s | 546 s | 99.5% |
-| MXU: 3.2 G weights / 16 per word / 54 MHz, x up to 8 positions | ~30 s at kmax 8 (overlapped with streaming) | hidden |
+| MXU: 3.2 G weights / 16 per word / 67.5 MHz, x up to 8 positions | ~24 s at kmax 8 (overlapped with streaming) | hidden |
 | VPU, DMA, control | a few seconds | hidden |
 | host: draft model (xl, 7 drafts) + round trip | ~7 s | ~1% |
 
@@ -49,9 +49,9 @@ would not help the 3B at all.
 
 ## Levers for the resident models
 
-- 72 MHz instead of 54 MHz (+33%): the SDRAM runs clean at 72 MHz, but a
-  72 MHz chip build computes wrong results although post-route timing passes
-  (DSP paths are untimed by nextpnr) - docs/bringup.md.
+- 67.5 MHz instead of 54 MHz (+25%): done, bit-exact on the board. 72 MHz
+  (+33%) still fails in the VPU's scalar results although post-route timing
+  passes - docs/bringup.md.
 - A phase-shifted SDRAM clock for 90-108 MHz (+25-50% bandwidth).
 - stories15M at int8 with a 4096-id classifier: better accuracy (+0.45% ppl
   instead of +37%) at about the same bytes per token.

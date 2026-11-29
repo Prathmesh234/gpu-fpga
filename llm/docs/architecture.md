@@ -3,7 +3,7 @@
 TLLM is a small LLM inference chip for the Tang Nano 20K (Gowin GW2AR-18C:
 20,736 LUT4, 15,552 flip-flops, 46 x 18 Kbit block RAMs, 48 18x18
 multipliers, 8 MB in-package SDRAM) with the host Mac as the memory for models
-that do not fit on the board. It runs at 54 MHz. This page describes the
+that do not fit on the board. It runs at 67.5 MHz. This page describes the
 blocks and how a token is computed; the instruction set is docs/isa.md, the
 host protocol docs/host_link.md, the VPU's arithmetic docs/vpu.md.
 
@@ -67,7 +67,7 @@ help them.
 | SDRAM controller | `hw/rtl/memory/sdram_stream.sv` | full-page bursts of 1..256 words; 278 MB/s at 72 MHz |
 | host interface | `hw/rtl/io/host_if.sv` | parses host commands at any time (also during a run), writes SDRAM / IMEM / the prompt and draft memories, fills the weight ring, sends tokens and credits |
 | UART | `hw/rtl/io/uart_fast.sv` | receiver with a fractional bit period (4.2 clocks per bit at 12.9 Mbaud), transmitter + throttle |
-| clocking | `hw/rtl/board/pll.sv` | 27 MHz crystal -> 54 MHz (presets 54..108), power-on reset |
+| clocking | `hw/rtl/board/pll.sv` | 27 MHz crystal -> 67.5 MHz (presets 54..108), power-on reset |
 
 ## Memories
 
@@ -112,6 +112,6 @@ weights per byte, 1.6 bits/weight) and the FPGA unpacks them
 
 ## Resources
 
-84.8% of the LUT positions (13,651 LUT4 + 3,930 ALU), 55% of the flip-flops,
-34 of 46 block RAMs, 19 of 48 18x18 multipliers; 114 MHz post-route at a 54 MHz
-target. What was cut to get there: docs/ablations/area.md.
+85.0% of the LUT positions (13,665 LUT4 + 3,954 ALU), 56% of the flip-flops,
+34 of 46 block RAMs, 19 of 48 18x18 multipliers; 117 MHz post-route at a 68 MHz
+target (bitstream tllm67). What was cut to get there: docs/ablations/area.md.

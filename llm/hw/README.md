@@ -23,11 +23,11 @@ hw/
 
 | module | file | role | standalone size (LUT / ALU / DFF / MULT) |
 |--------|------|------|------------------------------------------|
-| `tllm_top` | `rtl/tllm_top.sv` | top level; SCRATCH, XBUF, IMEM, prompt RAM; SDRAM arbiter; weight-ring pointers and credits | (whole chip, placed: 13,651 LUT4 + 3,930 ALU, 8,680 DFF, 34 BSRAM, 31 multipliers) |
+| `tllm_top` | `rtl/tllm_top.sv` | top level; SCRATCH, XBUF, IMEM, prompt RAM; SDRAM arbiter; weight-ring pointers and credits | (whole chip, placed: 13,665 LUT4 + 3,954 ALU, 8,648 DFF, 34 BSRAM, 31 multipliers) |
 | `ctrl` | `rtl/control/ctrl.sv` | instruction fetch/decode, address generation, LOOP/LOOPL/LOOPK, batches, per-position argmax merge, draft acceptance, token output | 2,596 / 680 / 1,824 / 8 |
 | `mxu` | `rtl/compute/mxu.sv` | matrix-vector product, one weight word per clock, exact int32 accumulation, argmax; ring mode | 1,714 / 919 / 2,874 / 17 |
 | `mxu_post` | `rtl/compute/mxu_post.sv` | y = acc x row scale x x scale (fp32), shared with the DMA's dequantization | (inside mxu) |
-| `tern_unpack` | `rtl/compute/tern_unpack.sv` | base-3 bytes -> ternary words | 676 / 10 / 70 / 0 |
+| `tern_unpack` | `rtl/compute/tern_unpack.sv` | base-3 bytes -> ternary words | 676 / 10 / 70 / 0 (its 256-entry table stays in logic standalone; in the chip it is a block RAM) |
 | `vpu` | `rtl/vpu/vpu.sv` | fp32 vector unit (elementwise, reductions, special functions, QUANT8) | 2,119 / 737 / 1,609 / 5 |
 | `fp32_*` | `rtl/vpu/fp32_units.sv` | pipelined fp32 add, mul, itof, ftoi8, special-function unit | (inside vpu, mxu_post) |
 | `dma` | `rtl/memory/dma.sv` | SDRAM <-> SCRATCH/XBUF modes (docs/isa.md) | 805 / 195 / 363 / 0 |
@@ -44,16 +44,18 @@ placed whole chip is the authoritative number, docs/ablations/area.md).
 
 | parameter | chip value | meaning |
 |-----------|-----------|---------|
-| `PLL_MHZ` | 54 | system clock (presets 54, 67 (67.5), 72, 81, 90, 96, 99, 108) |
+| `PLL_MHZ` | 67 (= 67.5 MHz) | system clock (presets 54, 67 (67.5), 72, 81, 90, 96, 99, 108); 72 fails on the board |
 | `BAUD` | 12_904_800 | the bridge's real "12M" line rate (docs/ablations/link_rates.md) |
-| `RD_LAT`, `CAP_NEG` | 3, 1 | SDRAM read capture: cycles and falling edge (54 MHz) |
-| `TX_GAP` | 1000 | clocks between transmitted bytes (the bridge's FPGA->host limit) |
+| `RD_LAT`, `CAP_NEG` | 3, 0 | SDRAM read capture: cycles and edge (rising at 67.5 MHz; falling at 54 MHz) |
+| `TX_GAP` | 1250 | clocks between transmitted bytes (the bridge's FPGA->host limit, ~54 KB/s) |
 
 ## Build and load
 
 ```sh
-make bitstream            # = FREQ=54 bash hw/build.sh tllm_top tllm54 -set PLL_MHZ 54 -set RD_LAT 3 -set CAP_NEG 1 -set BAUD 12904800
-make flash                # openFPGALoader -b tangnano20k build/tllm54.fs (SRAM, until power-off)
+make bitstream            # = FREQ=68 bash hw/build.sh tllm_top tllm67 -set PLL_MHZ 67 -set RD_LAT 3 -set CAP_NEG 0 \
+                          #       -set BAUD 12904800 -set TX_GAP 1250
+make bitstream54          # the 54 MHz fallback
+make flash                # openFPGALoader -b tangnano20k build/tllm67.fs (SRAM, until power-off)
 ```
 
 `hw/build.sh` prints utilisation and both "Max frequency" lines (the second,
