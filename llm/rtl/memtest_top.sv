@@ -32,7 +32,7 @@ module memtest_top #(
     output wire [1:0]  O_sdram_ba,
     inout  wire [31:0] IO_sdram_dq
 );
-    localparam integer CLK_HZ = PLL_MHZ * 1_000_000;
+    localparam integer CLK_HZ = (PLL_MHZ == 67) ? 67_500_000 : PLL_MHZ * 1_000_000;
     wire sclk, lock, rst;
     sys_pll #(.PLL_MHZ(PLL_MHZ)) u_pll (.clkin(clk), .clkout(sclk), .lock(lock));
     por_reset u_por (.clk(sclk), .lock(lock), .rst(rst));
