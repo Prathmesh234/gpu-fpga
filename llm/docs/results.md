@@ -12,6 +12,13 @@ instruction-level reference (`ref/tllm_ref.py` with the bit-exact VPU model).
 | tiny BitNet-shaped (test) | — | ternary, streamed | 54 MHz | 10/10 tokens bit-exact | link-bound |
 | BitNet b1.58 large | 0.7B | ternary, streamed from host RAM (base-3, 137 MB + 25 MB lm_head per token) | 54 MHz | "The capital of France is the capital of": generated tokens = bit-exact reference | 174 s per prompt position, 206 s per generated token (link-bound: 784 KB/s) |
 
+**Prefill** (prompt positions share one weight pass, docs/perf.md lever 1):
+BitNet-large, 6-token prompt "The capital of France is": first generated
+token after **206 s with kmax 8** (one pass over the weights) instead of
+1078 s position by position (5.2x), same token (" the"). Full run:
+"The capital of France is the capital of the country," (6 tokens, 1235 s;
+the first 4 checked against the bit-exact reference).
+
 stories260K: "Once upon a time, there was a little girl named Lily. She loved to
 play outside in the park. One day, she saw a big, red ball."
 

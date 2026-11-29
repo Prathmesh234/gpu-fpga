@@ -124,12 +124,19 @@ def main():
     ngen = int(a[2]) if len(a) > 2 and not a[2].startswith("--") else 8
     seq = int(a[a.index("--seq") + 1]) if "--seq" in a else 64
     kmax = int(a[a.index("--kmax") + 1]) if "--kmax" in a else 1
+    chunk = int(a[a.index("--chunk") + 1]) if "--chunk" in a else 512
+    ochunk = int(a[a.index("--ochunk") + 1]) if "--ochunk" in a else None
     import bitnet
     model = bitnet.Bitnet(which)
     sp = bitnet.sp_tokenizer()
     ptoks = [bitnet.BOS] + sp.encode(prompt)
-    prog = BitnetProgram(model, max_seq=seq, kmax=kmax)
+    prog = BitnetProgram(model, max_seq=seq, kmax=kmax, chunk=chunk, o_chunk=ochunk)
     plan = StreamPlan(prog)
+    print(f"layout: ring {prog.ring_size} words @ {prog.ring_base}, kv @ {prog.kv_base}, slots {prog.slots} x{kmax}, "
+          f"scratch {prog.scratch_top}, xbuf {prog.xbuf_top}; wire bytes/token: "
+          f"{(plan.body_bytes + plan.tail_bytes) / 1e6:.1f} MB -> {(plan.body_bytes + plan.tail_bytes) / 784e3:.0f} s at 784 KB/s")
+    if "--dry" in a:
+        return
     b = Board()
     # resident image: constants, RoPE (KV is written by the chip)
     top = max(base + len(w) for base, w in prog.img.items())

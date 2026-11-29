@@ -44,18 +44,21 @@ receives token ids.
 - `host/tllm.py` — upload, run, stream tokens from the board
 - `models/` — float references, quantization studies (llama2.c, BitNet)
 
-## Iterations
+## Iterations (see docs/results.md for the board runs)
 
 | step | model | where weights live | status |
 |------|-------|--------------------|--------|
-| 0 | link + SDRAM bring-up | — | done, on board |
-| 1 | stories260K (int8) | SDRAM | full-chip RTL sim bit-exact vs reference (real VPU); ~1.5 ms/token at 72 MHz |
-| 2 | stories15M (int4, 128 ctx) | SDRAM (99% full) | coherent in the reference; ~28 ms/token expected (SDRAM-bound) |
-| 3 | BitNet b1.58 large (0.7B) | host RAM, streamed | reference: 5/6 tokens = numpy model; streamed path bit-exact in RTL sim (tiny model); ~205 s/token (link-bound) |
-| 4 | BitNet b1.58 3B | host RAM, streamed | compiler fits it (low-memory program); ~890 s/token (link-bound) |
+| 0 | link + SDRAM bring-up | — | on board: 784 KB/s link, 8 MB SDRAM clean |
+| 1 | stories260K (int8) | SDRAM | **on board: 40/40 tokens bit-exact, 406 tok/s** |
+| 2 | stories15M (int4, 128 ctx) | SDRAM | **on board: 100/100 bit-exact, 24 tok/s** |
+| 3 | BitNet b1.58 large (0.7B) | host RAM, streamed | **on board: generated tokens = bit-exact reference; 206 s/token (link-bound)** |
+| 3b | prefill (prompt positions share one weight pass) | — | on board (tiny streamed model, bit-exact); BitNet-large run in progress |
+| 4 | BitNet b1.58 3B | host RAM, streamed | layout fits (S=32, kmax 8, 1 MB ring); ~890 s/token expected |
 
-Next: place & route of the full chip (first attempt was ~95% of slices;
-area cuts in progress), then first tokens on the board.
+Open items: 72 MHz (post-route STA passes but the board computes wrong at
+72 MHz - DSP paths are untimed by nextpnr; runs at 54 MHz), speculative
+verification (several tokens per weight pass for generation), stories15M
+int8 with a pruned vocabulary (+0.45% ppl instead of +37%).
 
 ## Verification ladder
 
