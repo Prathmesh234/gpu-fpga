@@ -57,7 +57,7 @@ def t2_matrix(q):
 
 
 class BitnetProgram:
-    def __init__(self, model, max_seq=64, chunk=512, cls_fmt=isa.FMT_I4):
+    def __init__(self, model, max_seq=64, chunk=512, cls_fmt=isa.FMT_I4, kmax=1):
         cfg = model.cfg
         self.model, self.cfg = model, cfg
         D, I, nl, nh, hd = cfg.hidden, cfg.intermediate, cfg.n_layers, cfg.n_heads, cfg.head_size
@@ -68,6 +68,7 @@ class BitnetProgram:
         nch = I // chunk
         self.D, self.I, self.nl, self.nh, self.hd, self.V, self.S, self.C, self.nch = D, I, nl, nh, hd, V, S, chunk, nch
         self.cls_fmt = cls_fmt
+        self.kmax = kmax
 
         # ---------------- resident SDRAM image ----------------
         sd = Alloc(1 << 21)
@@ -96,6 +97,11 @@ class BitnetProgram:
         self.blk = self.vs_off + S
         self.kv_base = sd.take(nl * nh * self.blk)
         self.spill = sd.take(I)
+        # prefill: one SDRAM slot per batch position (X, h, attention out, h2,
+        # FFN spill, per-chunk stats); kmax = 1 uses the single-position program
+        nchunk = I // chunk
+        self.slot = 4 * D + I + 2 * nchunk
+        self.slots = sd.take(self.slot * kmax) if kmax > 1 else 0
         sd.take(0, align=256)
         self.ring_base = sd.top
         ring_words = (1 << 21) - self.ring_base
@@ -144,15 +150,20 @@ class BitnetProgram:
         qcls, scls = quant_rows(model.embed, cls_fmt)
         self.cls_words, self.cls_nw = pack_rows(qcls, cls_fmt, scls)
         self.embed = model.embed.astype(np.float32)
-        self._program()
+        if kmax > 1:
+            self._program_prefill()
+        else:
+            self._program()
 
     # ------------------------------------------------------------------ stream
-    def segments(self, pos, tok, plen):
-        """The host weight stream for one position, in program order, as
-        (uint32 words, kind) with kind 't2' (ternary, sent base-3) or 'raw'."""
+    def segments(self, pos, toks, plen):
+        """The host weight stream for one run (a batch of positions pos..), in
+        program order, as (uint32 words, kind), kind 't2' (ternary, sent
+        base-3) or 'raw'. toks: the batch's tokens (or a single token)."""
         C, D = self.C, self.D
         nw = C * (D // 16)
-        out = [(self.embed[tok].view(np.uint32), "raw")]
+        toks = [toks] if np.isscalar(toks) else list(toks)
+        out = [(self.embed[t].view(np.uint32), "raw") for t in toks]
         for e in self.layers:
             out += [(e["const"], "raw"), (e["input"], "raw"), (e["qkv"], "t2"), (e["inner"], "raw"),
                     (e["o"], "t2"), (e["post"], "raw")]
@@ -160,12 +171,12 @@ class BitnetProgram:
                 b = c * (2 * nw + C)
                 out += [(e["ffn"][b:b + 2 * nw], "t2"), (e["ffn"][b + 2 * nw:b + 2 * nw + C], "raw")]
             out += [(e["down"], "t2")]
-        if pos + 1 >= plen:
+        if pos + len(toks) >= plen:
             out += [(self.final_norm, "raw"), (self.cls_words, "raw")]
         return out
 
-    def words(self, pos, tok, plen):
-        return [w for w, _ in self.segments(pos, tok, plen)]
+    def words(self, pos, toks, plen):
+        return [w for w, _ in self.segments(pos, toks, plen)]
 
     def words_per_token(self, sampled=True):
         n = self.D
@@ -342,6 +353,234 @@ class BitnetProgram:
             loop(isa.OP_LOOP, nch, chunk2)
         loop(isa.OP_LOOPL, nl, layer)
         # final norm + lm_head (only where a token is sampled)
+        rmsnorm(X, OUT, skip=1)
+        quant(OUT, D, X0, skip=1)
+        ring_mxu(V, self.cls_nw, 0, scale=4, rscale=0, fmt=self.cls_fmt, hdr=1, argmax=1, skip=1)
+        E(isa.OP_END)
+        assert len(P) <= 1024, len(P)
+        self.prog = P
+
+
+    def _program_prefill(self):
+        """Prefill program: each run covers a batch of up to `kmax` positions.
+        Every streamed weight chunk is applied to each position of the batch by
+        rewinding the ring (LOOPK rw=1); per-position state lives in an SDRAM
+        slot (X, normalised input h, attention output o, post-norm h2, FFN
+        spill and per-chunk stats). The stream is the single-position stream
+        with one embedding row per batch position."""
+        D, I, nl, nh, hd, V, S, C, nch = self.D, self.I, self.nl, self.nh, self.hd, self.V, self.S, self.C, self.nch
+        NC = max(c for c in range(16, 513, 16) if D % c == 0)
+        self.NC = NC
+        SLOT = self.slot
+        SX, SH, SO, SH2, SG = 0, D, 2 * D, 3 * D, 4 * D
+        SAM, SSS = 4 * D + I, 4 * D + I + nch
+        sl = self.slots
+        sp = Alloc(8192)
+        X, OUT = sp.take(D), sp.take(D)
+        H1, H3, WC = OUT, OUT + C, OUT + 2 * C
+        if 3 * C > D:
+            H1, H3, WC = sp.take(C), sp.take(C), sp.take(C)
+        QH, KH, VH, T1, T2 = (sp.take(hd) for _ in range(5))
+        RC = sp.take(2 * hd)
+        RS = RC + hd
+        ATT, VSB = sp.take(S), sp.take(S)
+        WN = sp.take(NC)
+        CONST, ONE = sp.take(8), sp.take(1)
+        AMARR, SSARR = sp.take(nch), sp.take(nch)
+        xa = Alloc(8192, align=16)
+        X0 = xa.take(D)
+        XQ, XK, XV, XP = xa.take(hd), xa.take(hd), xa.take(hd), xa.take(S)
+        self.scratch_top, self.xbuf_top = sp.top, xa.top
+        k_row = hd // 4 + 1
+        blk = self.blk
+
+        P = []
+        E = lambda op, **kw: P.append(isa.encode(op, **kw))  # noqa: E731
+        Vv = isa.VOPS
+
+        def vec(name, dst, a, n, b=0, s=0, t=0, r=0, nfp=0, ds=1, as_=1, bs=1, **kw):
+            E(isa.OP_VOP, vop=Vv[name], dst=dst, a=a, b=b, n=n, s=s, t=t, r=r, nfp=nfp,
+              ds=ds, **{"as": as_}, bs=bs, **kw)
+
+        def scal(name, s, t=0, r=0, **kw):
+            E(isa.OP_VOP, vop=Vv[name], s=s, t=t, r=r, n=1, **kw)
+
+        def quant(src, n, xdst, qscale=13, nfp=0, skip=0, **kw):
+            vec("ABSMAX", 0, src, n, r=2, nfp=nfp, skip=skip, **kw)
+            scal("SRECIP", 2, r=3, skip=skip)
+            scal("SMUL", 3, 12, r=3, skip=skip)
+            scal("SMUL", 2, qscale, r=4, skip=skip)
+            vec("QUANT8", xdst, src, n, s=3, nfp=nfp, skip=skip, **kw)
+
+        def ring_load(local, n, skip=0, **kw):
+            E(isa.OP_DMA, mode=isa.DMA_LOAD, base=RING, local=local, n=n, skip=skip, **kw)
+
+        def ring_mxu(rows, rwords, out, scale, rscale=7, fmt=isa.FMT_T2, hdr=0, xbase=X0 // 16, **kw):
+            E(isa.OP_MXU, base=RING, rows=rows, rwords=rwords, fmt=fmt, hdr=hdr, scale=scale,
+              rscale=rscale, xbase=xbase, out=out, **kw)
+
+        def slot_load(off, local, n, skip=0, **kw):
+            E(isa.OP_DMA, mode=isa.DMA_LOAD, base=sl + off, base_k=1, local=local, n=n, skip=skip, **kw)
+
+        def slot_store(off, local, n, skip=0, **kw):
+            E(isa.OP_DMA, mode=isa.DMA_STORE, base=sl + off, base_k=1, local=local, n=n, skip=skip, **kw)
+
+        def loop(kind, count, body, skip=0, rw=0):
+            start = len(P)
+            E(kind, count=count, len=0, skip=skip, rw=rw)
+            body()
+            n = len(P) - start - 1
+            P[start] = isa.encode(kind, count=count, len=n, skip=skip, rw=rw)
+
+        def seth(**kw):
+            f = dict(hs_scr=0, hs_xb=0, hs_sd=0, kvshift=0, ls_sd=0, ks_sd=SLOT)
+            f.update(kw)
+            E(isa.OP_SETH, **f)
+
+        def rmsnorm(src, dst, skip=0):
+            """dst = src * rsqrt(mean(src^2)+eps) * w, w streamed in NC-word chunks."""
+            vec("SUMSQ", 0, src, D, r=1, skip=skip)
+            scal("SMUL", 1, 10, r=1, skip=skip)
+            scal("SADD", 1, 11, r=1, skip=skip)
+            scal("SRSQRT", 1, r=1, skip=skip)
+            vec("MULS", dst, src, D, s=1, skip=skip)
+            seth(hs_scr=NC)
+
+            def body():
+                ring_load(WN, NC, skip=skip)
+                vec("MUL", dst, dst, NC, b=WN, dst_h=1, a_h=1, skip=skip)
+            loop(isa.OP_LOOP, D // NC, body, skip=skip)
+
+        E(isa.OP_SETK, kmax=self.kmax)                                  # must be first
+        for r, v in ((10, 1.0 / D), (11, 1e-5), (12, 127.0), (13, 1.0 / 127),
+                     (14, 1.0 / (127 * math.sqrt(hd))), (15, 1.0 / I)):
+            E(isa.OP_SETS, r=r, imm=f2u(v))
+        E(isa.OP_DMA, mode=isa.DMA_LOAD, base=self.const_base, local=ONE, n=1)
+        seth()
+
+        def emb():
+            ring_load(X, D)                                             # this position's embedding
+            slot_store(SX, X, D)
+        loop(isa.OP_LOOPK, 0, emb, rw=0)
+
+        def layer():
+            ring_load(CONST, 8)
+
+            def innorm():
+                slot_load(SX, X, D)
+                rmsnorm(X, OUT)
+                slot_store(SH, OUT, D)
+            loop(isa.OP_LOOPK, 0, innorm, rw=1)
+            seth(hs_scr=hd, hs_sd=blk, ls_sd=nh * blk)
+
+            def head():
+                def pos_k():
+                    kvb = self.kv_base
+                    slot_load(SH, OUT, D)
+                    quant(OUT, D, X0)
+                    scal("SADD", 4, 0, r=8)
+                    E(isa.OP_DMA, mode=isa.DMA_LOAD, base=self.rope_base, pstride=2 * hd, local=RC, n=2 * hd)
+                    for i, dst in ((0, QH), (1, KH), (2, VH)):
+                        vec("SUM", 0, CONST + i, 1, r=7)
+                        ring_mxu(hd, D // 16, dst, scale=8)
+                    for vb in (QH, KH):
+                        vec("MUL", T1, vb, hd, b=RC)
+                        vec("MUL", T2, RS, hd, b=vb, bswap=1)
+                        vec("ADD", vb, T1, hd, b=T2)
+                    quant(KH, hd, XK)
+                    E(isa.OP_DMA, mode=isa.DMA_XROW, base=kvb + self.k_off, pstride=k_row, base_kv=1, sreg=4,
+                      local=XK, n=hd)
+                    quant(VH, hd, XV)
+                    E(isa.OP_DMA, mode=isa.DMA_SCATTER, base=kvb + self.vt_off, base_kv=1, stride=S // 4,
+                      local=XV, n=hd)
+                    E(isa.OP_DMA, mode=isa.DMA_SREG, base=kvb + self.vs_off, pstride=1, base_kv=1, sreg=4)
+                    quant(QH, hd, XQ, qscale=14)
+                    E(isa.OP_MXU, base=kvb + self.k_off, base_kv=1, rows=1, rfp=1, rwords=hd // 4,
+                      fmt=isa.FMT_I8, hdr=1, scale=4, xbase=XQ // 16, out=ATT)
+                    vec("MAX", 0, ATT, 1, nfp=1, r=5)
+                    vec("EXPS", ATT, ATT, 1, nfp=1, s=5)
+                    vec("SUM", 0, ATT, 1, nfp=1, r=6)
+                    scal("SRECIP", 6, r=6)
+                    E(isa.OP_DMA, mode=isa.DMA_LOAD, base=kvb + self.vs_off, base_kv=1, local=VSB, n=1, nfp=1)
+                    vec("MUL", ATT, ATT, 1, b=VSB, nfp=1)
+                    vec("ABSMAX", 0, ATT, 1, nfp=1, r=2)
+                    scal("SRECIP", 2, r=3)
+                    scal("SMUL", 3, 12, r=3)
+                    scal("SMUL", 2, 13, r=4)
+                    scal("SMUL", 4, 6, r=4)
+                    vec("QUANT8", XP, ATT, 1, nfp=1, s=3)
+                    E(isa.OP_MXU, base=kvb + self.vt_off, base_kv=1, rows=hd, rwfp=1, rstride=S // 4,
+                      fmt=isa.FMT_I8, hdr=0, scale=4, xbase=XP // 16, out=OUT, head_h=1)
+                    # this head's slice of the position's attention output -> its slot
+                    E(isa.OP_DMA, mode=isa.DMA_STORE, base=sl + SO, base_k=1, t_is_h=1, tstride=hd,
+                      local=OUT, local_h=1, n=hd)
+                loop(isa.OP_LOOPK, 0, pos_k, rw=1)
+            loop(isa.OP_LOOP, nh, head)
+            seth()
+
+            def oproj():
+                slot_load(SO, OUT, D)
+                rmsnorm(OUT, OUT)                                       # inner_attn_ln
+                quant(OUT, D, X0)
+                vec("SUM", 0, CONST + 3, 1, r=7)
+                ring_mxu(D, D // 16, OUT, scale=4)
+                slot_load(SX, X, D)
+                vec("ADD", X, X, D, b=OUT)
+                slot_store(SX, X, D)
+            loop(isa.OP_LOOPK, 0, oproj, rw=1)
+
+            def postnorm():
+                slot_load(SX, X, D)
+                rmsnorm(X, OUT)                                         # post_attention_layernorm
+                slot_store(SH2, OUT, D)
+            loop(isa.OP_LOOPK, 0, postnorm, rw=1)
+            seth()
+
+            def chunk1():
+                def pos_k():
+                    slot_load(SH2, OUT, D)
+                    quant(OUT, D, X0)
+                    scal("SADD", 4, 0, r=8)
+                    vec("SUM", 0, CONST + 4, 1, r=7)
+                    ring_mxu(C, D // 16, H1, scale=8)
+                    vec("SUM", 0, CONST + 5, 1, r=7)
+                    ring_mxu(C, D // 16, H3, scale=8)
+                    vec("SILUMUL", H1, H1, C, b=H3)
+                    vec("SUMSQ", 0, H1, C, r=5)
+                    ring_load(WC, C)
+                    vec("MUL", H1, H1, C, b=WC)
+                    vec("ABSMAX", 0, H1, C, r=6)
+                    E(isa.OP_DMA, mode=isa.DMA_SREG, base=sl + SAM, base_k=1, t_is_h=1, tstride=1, sreg=6)
+                    E(isa.OP_DMA, mode=isa.DMA_SREG, base=sl + SSS, base_k=1, t_is_h=1, tstride=1, sreg=5)
+                    E(isa.OP_DMA, mode=isa.DMA_STORE, base=sl + SG, base_k=1, t_is_h=1, tstride=C, local=H1, n=C)
+                loop(isa.OP_LOOPK, 0, pos_k, rw=1)
+            loop(isa.OP_LOOP, nch, chunk1)
+
+            def chunk2():
+                def pos_k():
+                    slot_load(SAM, AMARR, nch)
+                    slot_load(SSS, SSARR, nch)
+                    vec("MAX", 0, AMARR, nch, r=6)
+                    vec("SUM", 0, SSARR, nch, r=5)
+                    scal("SMUL", 5, 15, r=5)
+                    scal("SADD", 5, 11, r=5)
+                    scal("SRSQRT", 5, r=5)
+                    scal("SRECIP", 6, r=3)
+                    scal("SMUL", 3, 12, r=3)
+                    scal("SMUL", 6, 13, r=4)
+                    scal("SMUL", 4, 5, r=4)
+                    E(isa.OP_DMA, mode=isa.DMA_LOAD, base=sl + SG, base_k=1, t_is_h=1, tstride=C, local=H1, n=C)
+                    vec("QUANT8", X0, H1, C, s=3)
+                    vec("SUM", 0, CONST + 6, 1, r=7)
+                    ring_mxu(D, C // 16, OUT, scale=4)
+                    slot_load(SX, X, D)
+                    vec("ADD", X, X, D, b=OUT)
+                    slot_store(SX, X, D)
+                loop(isa.OP_LOOPK, 0, pos_k, rw=1)
+            loop(isa.OP_LOOP, nch, chunk2)
+        loop(isa.OP_LOOPL, nl, layer)
+        # final norm + lm_head for the batch's last position (K = BATCH-1 here)
+        slot_load(SX, X, D, skip=1)
         rmsnorm(X, OUT, skip=1)
         quant(OUT, D, X0, skip=1)
         ring_mxu(V, self.cls_nw, 0, scale=4, rscale=0, fmt=self.cls_fmt, hdr=1, argmax=1, skip=1)

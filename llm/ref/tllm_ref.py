@@ -47,27 +47,17 @@ class Machine:
         self.sreg = [0] * 16
         self.imem = []
         self.stats = {"mxu_words": 0, "mxu_rows": 0, "vop": 0, "dma": 0, "ring_words": 0}
-        self.ring = collections.deque()      # host weight stream: uint32 arrays, in program order
-        self.ring_off = 0                    # words already taken from ring[0]
-        self.feed = None                     # feed(pos, tok, plen) -> list of uint32 arrays
+        self.ring = np.zeros(0, dtype=np.uint32)   # this run's host weight stream
+        self.ring_rd = 0                     # words consumed (rewound by LOOPK rw=1)
+        self.feed = None                     # feed(pos, toks, plen) -> list of uint32 arrays
 
     def ring_take(self, n):
-        parts = []
-        need = n
-        while need:
-            if not self.ring:
-                raise RuntimeError(f"ring underrun: need {n}")
-            head = self.ring[0]
-            avail = len(head) - self.ring_off
-            k = min(avail, need)
-            parts.append(head[self.ring_off:self.ring_off + k])
-            self.ring_off += k
-            need -= k
-            if self.ring_off == len(head):
-                self.ring.popleft()
-                self.ring_off = 0
+        if self.ring_rd + n > len(self.ring):
+            raise RuntimeError(f"ring underrun: need {n} at {self.ring_rd} of {len(self.ring)}")
+        out = self.ring[self.ring_rd:self.ring_rd + n]
+        self.ring_rd += n
         self.stats["ring_words"] += n
-        return np.concatenate(parts).astype(np.uint32) if len(parts) > 1 else parts[0].astype(np.uint32)
+        return out
 
     # ------------------------------------------------------------------ MXU
     def mxu(self, d, pos, h_sd, h_scr, h_xb):
@@ -126,9 +116,11 @@ class Machine:
             self.sp[addr] = y
 
     # ------------------------------------------------------------------ DMA
-    def dma(self, d, pos, tok, h_sd, h_scr, h_xb):
+    def dma(self, d, pos, tok, h_sd, h_scr, h_xb, k_sd=0, H=0):
         mode = d["mode"]
-        addr = (d["base"] + pos * d["pstride"] + tok * d["tstride"] + (h_sd if d["base_kv"] else 0)) & 0x1FFFFF
+        tmul = H if d["t_is_h"] else tok
+        addr = (d["base"] + pos * d["pstride"] + tmul * d["tstride"] + (h_sd if d["base_kv"] else 0)
+                + (k_sd if d["base_k"] else 0)) & 0x1FFFFF
         xb_mode = mode in (isa.DMA_XROW, isa.DMA_SCATTER)
         local = d["local"] + ((h_xb if xb_mode else h_scr) if d["local_h"] else 0)
         n = (pos + d["n"]) if d["nfp"] else d["n"]
@@ -178,25 +170,37 @@ class Machine:
 
     # ------------------------------------------------------------------ run
     def run(self, prompt, ngen, max_steps=10**8, trace=None):
+        """Generate ngen tokens after `prompt`. Each run of the program covers
+        BATCH positions (prefill batches while in the prompt, see isa.py)."""
         prog = [isa.decode(w) for w in self.imem]
         plen = len(prompt)
-        pos, tok, emitted = 0, prompt[0], 0
+        pos, emitted = 0, 0
+        seq = list(prompt)                   # tokens known so far (prompt + generated)
         self.samp = 0
         out = []
-        hs_scr = hs_xb = hs_sd = kvshift = ls_sd = 0
+        hs_scr = hs_xb = hs_sd = kvshift = ls_sd = ks_sd = 0
+        kmax = 1
         while True:
+            batch = min(kmax, plen - pos) if pos < plen else 1
             if self.feed is not None:
-                self.ring.extend(np.asarray(a, dtype=np.uint32) for a in self.feed(pos, tok, plen))
+                parts = [np.asarray(a, dtype=np.uint32) for a in self.feed(pos, seq[pos:pos + batch], plen)]
+                self.ring = np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint32)
+                self.ring_rd = 0
             pc, H, L = 0, 0, 0
             in_loop, lp_start, lp_end, lp_count = False, 0, 0, 0
             in_loopl, ll_start, ll_end, ll_count = False, 0, 0, 0
+            in_loopk, lk_start, lk_end, lk_rw, lk_mark = False, 0, 0, 0, 0
+            K = batch - 1                    # outside a LOOPK: the batch's last position
             while True:
                 d = prog[pc]
                 op = d["op"]
+                pe = pos + K                 # effective position
+                tk = seq[pe] if pe < len(seq) else seq[-1]
                 h_scr = (H * hs_scr) & 0x1FFF
                 h_xb = (H * hs_xb) & 0x1FFF
                 h_sd = ((((H >> kvshift) & 0x1FFF) * hs_sd) + (L & 0x1FFF) * ls_sd) & 0x1FFFFF
-                skip = d["skip"] and (pos + 1) < plen
+                k_sd = ((K & 0x1FFF) * ks_sd) & 0x1FFFFF
+                skip = d["skip"] and (pos + batch) < plen
                 if trace:
                     self.cur_L = L
                     trace(self, pc, d, pos, H)
@@ -206,9 +210,21 @@ class Machine:
                     if op == isa.OP_SETS:
                         if d["r"]:
                             self.sreg[d["r"]] = d["imm"]
+                    elif op == isa.OP_SETK:
+                        kmax = max(1, d["kmax"])
+                        if pc == 0 and pos < plen and min(kmax, plen - pos) != batch:
+                            # the batch size is decided when SETK (the first
+                            # instruction) runs: restart this run with it
+                            batch = min(kmax, plen - pos)
+                            if self.feed is not None:
+                                parts = [np.asarray(a, dtype=np.uint32)
+                                         for a in self.feed(pos, seq[pos:pos + batch], plen)]
+                                self.ring = np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint32)
+                                self.ring_rd = 0
+                            K = batch - 1
                     elif op == isa.OP_SETH:
                         hs_scr, hs_xb, hs_sd, kvshift = d["hs_scr"], d["hs_xb"], d["hs_sd"], d["kvshift"]
-                        ls_sd = d["ls_sd"]
+                        ls_sd, ks_sd = d["ls_sd"], d["ks_sd"]
                     elif op == isa.OP_LOOP:
                         in_loop = d["count"] != 0 and d["len"] != 0
                         H, lp_count, lp_start, lp_end = 0, d["count"], pc + 1, pc + d["len"]
@@ -219,17 +235,21 @@ class Machine:
                         L, ll_count, ll_start, ll_end = 0, d["count"], pc + 1, pc + d["len"]
                         pc += 1
                         continue
+                    elif op == isa.OP_LOOPK:
+                        in_loopk = d["len"] != 0
+                        K, lk_start, lk_end, lk_rw, lk_mark = 0, pc + 1, pc + d["len"], d["rw"], self.ring_rd
+                        pc += 1
+                        continue
                     elif op == isa.OP_VOP:
                         self.stats["vop"] += 1
                         vop = d["vop"]
                         dst = (d["dst"] + ((h_xb if vop == isa.VOPS["QUANT8"] else h_scr) if d["dst_h"] else 0)) & 0x1FFF
                         a = (d["a"] + (h_scr if d["a_h"] else 0)) & 0x1FFF
                         b = (d["b"] + (h_scr if d["b_h"] else 0)) & 0x1FFF
-                        n = ((pos + d["n"]) if d["nfp"] else d["n"]) & 0x3FFF
+                        n = ((pe + d["n"]) if d["nfp"] else d["n"]) & 0x3FFF
                         r = self.vpu.execute(vop, self.sp, self.xb, dst, a, b, n, d["ds"], d["as"],
                                              d["bs"], d["bswap"], self.sreg[d["s"]], self.sreg[d["t"]])
                         if vop == isa.VOPS["QUANT8"]:
-                            # top-level byte assembler zero-pads the last partial word
                             end = dst + n
                             pad = (-end) % 4
                             if pad:
@@ -237,10 +257,22 @@ class Machine:
                         if d["r"]:
                             self.sreg[d["r"]] = int(r) & 0xFFFFFFFF
                     elif op == isa.OP_MXU:
-                        self.mxu(d, pos, h_sd, h_scr, h_xb)
+                        self.mxu(d, pe, h_sd, h_scr, h_xb)
                     elif op == isa.OP_DMA:
-                        self.dma(d, pos, tok, h_sd, h_scr, h_xb)
-                # advance: the inner loop closes first, then the outer one
+                        self.dma(d, pe, tk, h_sd, h_scr, h_xb, k_sd, H)
+                # advance: inner-most loop first (K, then H, then L). The compiler
+                # never lets an H loop nested inside a K loop end on the K loop's last
+                # instruction (that would need H to close first).
+                if in_loopk and in_loop and pc == lk_end == lp_end and lp_start > lk_start:
+                    raise RuntimeError(f"pc {pc}: H loop inside K loop ends on the same instruction")
+                if in_loopk and pc == lk_end:
+                    if K + 1 < batch:
+                        K += 1
+                        if lk_rw:
+                            self.ring_rd = lk_mark
+                        pc = lk_start
+                        continue
+                    in_loopk, K = False, batch - 1
                 if in_loop and pc == lp_end:
                     if H + 1 < lp_count:
                         H += 1
@@ -257,14 +289,15 @@ class Machine:
                 max_steps -= 1
                 if max_steps <= 0:
                     raise RuntimeError("step limit")
-            # END
-            if pos + 1 < plen:
-                tok = prompt[pos + 1]
-                pos += 1
-            else:
-                tok = self.samp
-                out.append(tok)
-                emitted += 1
-                if emitted >= ngen:
-                    return out
-                pos += 1
+            # END: the batch's positions are done
+            if self.feed is not None and self.ring_rd != len(self.ring):
+                raise RuntimeError(f"stream not fully consumed: {self.ring_rd} of {len(self.ring)}")
+            pos += batch
+            if pos < plen:
+                continue                     # still inside the prompt
+            tok = self.samp
+            out.append(tok)
+            seq.append(tok)
+            emitted += 1
+            if emitted >= ngen:
+                return out

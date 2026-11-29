@@ -46,6 +46,8 @@
 `define D_SREG 14:11
 `define D_BASE_KV 10:10
 `define D_LOCAL_H 9:9
+`define D_BASE_K 8:8
+`define D_T_IS_H 7:7
 `define S_R 118:115
 `define S_IMM 31:0
 `define H_HS_SCR 118:106
@@ -53,5 +55,8 @@
 `define H_HS_SD 92:72
 `define H_KVSHIFT 71:69
 `define H_LS_SD 68:48
+`define H_KS_SD 47:27
 `define L_COUNT 118:103
 `define L_LEN 102:93
+`define L_RW 92:92
+`define K_KMAX 118:103

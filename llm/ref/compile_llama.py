@@ -115,7 +115,15 @@ class Alloc:
 
 
 # ------------------------------------------------------------------ compiler
-def compile_model(cfg, w, fmt=isa.FMT_I8, cls_fmt=isa.FMT_I8, max_seq=None):
+def compile_model(cfg, w, fmt=isa.FMT_I8, cls_fmt=isa.FMT_I8, max_seq=None, keep=None):
+    """keep: optional list of token ids; the chip then works with a pruned
+    vocabulary whose token i is keep[i] (tied embedding + classifier rows)."""
+    if keep is not None:
+        keep = list(keep)
+        w = dict(w)
+        w["cls"] = np.asarray(w["cls"])[keep]
+        w["emb"] = np.asarray(w["emb"])[keep] if not cfg["shared"] else w["cls"]
+        cfg = dict(cfg, vocab=len(keep))
     dim, hidden, nl = cfg["dim"], cfg["hidden"], cfg["n_layers"]
     nh, nkv, hs, kvd, vocab = cfg["n_heads"], cfg["n_kv_heads"], cfg["head_size"], cfg["kv_dim"], cfg["vocab"]
     S = max_seq or cfg["seq_len"]

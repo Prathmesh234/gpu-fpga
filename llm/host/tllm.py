@@ -108,10 +108,33 @@ def main():
     seq = int(a[a.index("--seq") + 1]) if "--seq" in a else None
     import llama2c
     cfg, w = load_llama2c(model)
-    img, prog, meta = compile_model(cfg, w, fmt, cls_fmt, seq)
+    keep = None
+    if "--vocab" in a:
+        # keep the K most frequent TinyStories tokens (models/vocab_prune.py counts)
+        K = int(a[a.index("--vocab") + 1])
+        import glob
+        cpath = sorted(glob.glob(os.path.join(here, "..", "models", "cache", "**", "vocab_counts_*.npy"),
+                                 recursive=True))[0]
+        counts = np.load(cpath)
+        keep = [int(i) for i in np.argsort(-counts, kind="stable")[:K]]
+        for must in (0, 1, 2):
+            if must not in keep:
+                keep[-1 - must] = must
+        keep = sorted(set(keep))
+    full_vocab = cfg["vocab"]
+    img, prog, meta = compile_model(cfg, w, fmt, cls_fmt, seq, keep=keep)
     image = image_to_array(img, meta["kv_base"])        # weights only; KV region is written by the chip
-    tok = llama2c.Tokenizer(tokp, cfg["vocab"])
-    ptoks = tok.encode(prompt, bos=True)
+    tok = llama2c.Tokenizer(tokp, full_vocab)
+    ptoks_full = tok.encode(prompt, bos=True)
+    if keep is not None:
+        index = {t: i for i, t in enumerate(keep)}
+        missing = [t for t in ptoks_full if t not in index]
+        assert not missing, f"prompt tokens outside the kept vocabulary: {missing}"
+        ptoks = [index[t] for t in ptoks_full]
+        to_full = lambda i: keep[i]  # noqa: E731
+    else:
+        ptoks = ptoks_full
+        to_full = lambda i: i  # noqa: E731
     assert len(ptoks) + ngen <= meta["max_seq"], "prompt + ngen exceeds the compiled context"
     b = Board()
     print(f"model {os.path.basename(model)}: {meta['n_instr']} instructions, image {len(image) * 4 / 1e6:.2f} MB, "
@@ -123,14 +146,15 @@ def main():
 
     def text(x):
         return x.decode("utf-8", "replace") if isinstance(x, (bytes, bytearray)) else x
-    sys.stdout.write(text(tok.decode(ptoks)))
+    prev = ptoks_full[-1]
+    sys.stdout.write(text(tok.decode(ptoks_full)))
 
     def show(t):
         nonlocal prev
         if t != 0xFFFF:
-            sys.stdout.write(text(tok.decode_piece(prev, t)))
+            sys.stdout.write(text(tok.decode_piece(prev, to_full(t))))
             sys.stdout.flush()
-            prev = t
+            prev = to_full(t)
 
     out, times, dt = b.generate(ptoks, ngen, on_token=show)
     print()
