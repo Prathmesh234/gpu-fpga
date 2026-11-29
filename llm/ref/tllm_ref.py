@@ -60,7 +60,7 @@ class Machine:
         return out
 
     # ------------------------------------------------------------------ MXU
-    def mxu(self, d, pos, h_sd, h_scr, h_xb):
+    def mxu(self, d, pos, h_sd, h_scr, h_xb, h_arg=None):
         rows = (pos + d["rows"]) if d["rfp"] else d["rows"]
         rwords = ((pos + 4) >> 2) if d["rwfp"] else d["rwords"]
         ncols = (pos + 1) if d["rwfp"] else 0
@@ -108,7 +108,10 @@ class Machine:
             for r in range(1, rows):
                 if keys[r] > keys[best]:
                     best = r
-            gidx = best + (h_scr if d["head_h"] else 0) + (d["rstride"] if d["base"] == isa.RING else 0)
+            # the row-index offset is H*hs_scr in 16 bits (ctrl.sv h_arg), not the
+            # 13-bit scratch offset: chunked lm_heads reach rows far above 8191
+            harg = h_scr if h_arg is None else h_arg
+            gidx = best + (harg if d["head_h"] else 0) + (d["rstride"] if d["base"] == isa.RING else 0)
             k = self.cur_K
             if self.best[k] is None or keys[best] > self.best[k][0]:
                 self.best[k] = (keys[best], gidx)
@@ -225,6 +228,7 @@ class Machine:
                 tk = run_toks[K] if K < len(run_toks) else seq[-1]
                 self.cur_K = K
                 h_scr = (H * hs_scr) & 0x1FFF
+                h_arg = (H * hs_scr) & 0xFFFF
                 h_xb = (H * hs_xb) & 0x1FFF
                 h_sd = ((((H >> kvshift) & 0x1FFF) * hs_sd) + (L & 0x1FFF) * ls_sd) & 0x1FFFFF
                 k_sd = ((K & 0x1FFF) * ks_sd) & 0x1FFFFF
@@ -283,7 +287,7 @@ class Machine:
                         if d["r"]:
                             self.sreg[d["r"]] = int(r) & 0xFFFFFFFF
                     elif op == isa.OP_MXU:
-                        self.mxu(d, pe, h_sd, h_scr, h_xb)
+                        self.mxu(d, pe, h_sd, h_scr, h_xb, h_arg)
                     elif op == isa.OP_DMA:
                         self.dma(d, pe, tk, h_sd, h_scr, h_xb, k_sd, H)
                 # advance: inner-most loop first (K, then H, then L). The compiler

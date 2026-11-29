@@ -21,6 +21,13 @@ kmax 8, GPTQ classifier: **125 s per weight pass** (was 206 s), tokens
 [278, 7483, 310, 278] = the bit-exact reference (`ref/run_bitnet_ref.py
 --kmax 8 --cls-quant gptq-mse --vpu ref`, 68 s on the host).
 
+**Bitstream tllm54h** (12.9M link, drafts in the prompt-finishing run,
+4-bit batch arithmetic; 113 MHz post-route at 54 MHz, 84.8% of LUT
+positions): stories260K 40/40 bit-exact (406 tok/s), streamed smoke kmax 1/3
+bit-exact, speculative smoke bit-exact with no drafts 17 passes, half-right
+drafts 7, oracle drafts **5** (was 6: the prompt-finishing run now carries
+drafts and emits 3 tokens).
+
 **Prefill** (prompt positions share one weight pass, docs/perf.md lever 1):
 BitNet-large, 6-token prompt "The capital of France is": first generated
 token after **206 s with kmax 8** (one pass over the weights) instead of
