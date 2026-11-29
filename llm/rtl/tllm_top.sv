@@ -10,8 +10,11 @@
 //   'C' addr[3] n[3]             -> sum32[4] xor32[4] of the region
 //   'R' addr[3] n[3]             -> the n words (slow, debug)
 //   'I' n[2] ins[16n]            load IMEM[0..n)
-//   'G' plen[2] ngen[2] tok[2*plen]   run; streams generated token ids
-//                                (2 bytes each), then FF FF
+//   'Q' base[3] lg[1]            weight ring = 2^lg words at base (256-aligned) -> 'q'
+//   'T' mode[1] n[3] payload     append n words to the ring (mode 0: 4n raw bytes,
+//                                mode 1: 16n/5 base-3 ternary bytes -> T2 words)
+//   'G' plen[2] ngen[2] tok[2*plen]   run; 16-bit messages back: token ids,
+//                                0x8000|k ring credits (k*4096 words consumed), 0xFFFF end
 //   'S'                          -> cycles total/vpu/mxu/dma (16 bytes)
 // ============================================================================
 module tllm_top #(
@@ -46,8 +49,7 @@ module tllm_top #(
     wire [7:0] rxd; wire rxv;
     uart_rx_fast #(.CLK_HZ(CLK_HZ), .BAUD(BAUD)) u_rx (
         .clk(sclk), .rst(rst), .rx(uart_rx_in), .data(rxd), .valid(rxv), .frame_err());
-    // TX byte FIFO -> throttled UART
-    reg  [7:0] txq_d; reg txq_v; wire txq_r;   // driven by host_if
+    wire [7:0] txq_d; wire txq_v; wire txq_r;
     wire [7:0] txf_d; wire txf_v, txf_r;
     fifo_fwft #(.W(8), .AW(6)) u_txf (.clk(sclk), .rst(rst), .wdata(txq_d), .wvalid(txq_v), .wready(txq_r),
         .rdata(txf_d), .rvalid(txf_v), .rready(txf_r), .count());
@@ -56,19 +58,21 @@ module tllm_top #(
 
     // ---------------------------------------------------------------- SDRAM
     reg         sd_valid; wire sd_ready; reg sd_we; reg [20:0] sd_addr; reg [8:0] sd_len; reg [3:0] sd_wbe;
+    reg  [1:0]  sd_tag;
     wire        sd_rvalid; wire [31:0] sd_rdata; wire sd_wreq; reg [31:0] sd_wdata; wire sd_init;
+    wire [1:0]  rd_tag, wr_tag;
     sdram_stream #(.RD_LAT(RD_LAT), .CAP_NEG(CAP_NEG),
                    .INIT_CYC(PLL_MHZ * 210), .REF_CYC(PLL_MHZ * 14)) u_sd (
         .clk(sclk), .rst(rst),
         .cmd_valid(sd_valid), .cmd_ready(sd_ready), .cmd_we(sd_we), .cmd_addr(sd_addr), .cmd_len(sd_len),
-        .cmd_wbe(sd_wbe), .cmd_tag(2'd0), .rd_tag(), .wr_tag(), .rd_valid(sd_rvalid), .rd_data(sd_rdata), .wr_req(sd_wreq), .wr_data(sd_wdata),
+        .cmd_wbe(sd_wbe), .cmd_tag(sd_tag), .rd_tag(rd_tag), .wr_tag(wr_tag),
+        .rd_valid(sd_rvalid), .rd_data(sd_rdata), .wr_req(sd_wreq), .wr_data(sd_wdata),
         .init_done(sd_init),
         .sdram_cke(O_sdram_cke), .sdram_cs_n(O_sdram_cs_n), .sdram_ras_n(O_sdram_ras_n),
         .sdram_cas_n(O_sdram_cas_n), .sdram_we_n(O_sdram_wen_n), .sdram_ba(O_sdram_ba),
         .sdram_a(O_sdram_addr), .sdram_dqm(O_sdram_dqm), .sdram_dq(IO_sdram_dq));
 
     // -------------------------------------------------------------- memories
-    // SCRATCH: 8192 x 32
     reg  [31:0] scratch [0:8191];
     reg         sp_we; reg [12:0] sp_waddr, sp_raddr; reg [31:0] sp_wdata; reg [31:0] sp_rdata;
     always @(posedge sclk) begin
@@ -77,7 +81,7 @@ module tllm_top #(
     end
     // XBUF: 8 KB as 4 lanes of 512 x 32 (word128 = byte addr[12:4], lane = [3:2])
     reg  [31:0] xb0 [0:511]; reg [31:0] xb1 [0:511]; reg [31:0] xb2 [0:511]; reg [31:0] xb3 [0:511];
-    reg         xw_we; reg [10:0] xw_addr; reg [31:0] xw_data;     // word address (byte >> 2)
+    reg         xw_we; reg [10:0] xw_addr; reg [31:0] xw_data;
     reg  [8:0]  xr_addr; reg [127:0] xr_data;
     always @(posedge sclk) begin
         if (xw_we && xw_addr[1:0] == 2'd0) xb0[xw_addr[10:2]] <= xw_data;
@@ -86,17 +90,15 @@ module tllm_top #(
         if (xw_we && xw_addr[1:0] == 2'd3) xb3[xw_addr[10:2]] <= xw_data;
         xr_data <= {xb3[xr_addr], xb2[xr_addr], xb1[xr_addr], xb0[xr_addr]};
     end
-    // IMEM: 1024 x 128
     reg  [127:0] imem [0:1023];
-    reg          im_we; reg [9:0] im_waddr; reg [127:0] im_wdata;
+    wire         im_we; wire [9:0] im_waddr; wire [127:0] im_wdata;
     wire [9:0]   im_raddr; reg [127:0] im_rdata;
     always @(posedge sclk) begin
         if (im_we) imem[im_waddr] <= im_wdata;
         im_rdata <= imem[im_raddr];
     end
-    // PROMPT: 1024 x 16
     reg  [15:0] prom [0:1023];
-    reg         pr_we; reg [9:0] pr_waddr; reg [15:0] pr_wdata;
+    wire        pr_we; wire [9:0] pr_waddr; wire [15:0] pr_wdata;
     wire [9:0]  pr_raddr; reg [15:0] pr_rdata;
     always @(posedge sclk) begin
         if (pr_we) prom[pr_waddr] <= pr_wdata;
@@ -107,23 +109,41 @@ module tllm_top #(
     wire        running; wire [1:0] unit; wire [15:0] pos;
     wire        tok_valid; wire [15:0] tok_out;
     wire [31:0] cyc_total, cyc_vpu, cyc_mxu, cyc_dma;
-    reg         run_start; reg [15:0] run_plen, run_ngen;
-    // VPU wires
+    wire        run_start; wire [15:0] run_plen, run_ngen;
     wire v_start; wire [5:0] v_op; wire [12:0] v_dst, v_a, v_b; wire [13:0] v_n;
     wire [1:0] v_ds, v_as, v_bs; wire v_bswap; wire [31:0] v_s, v_t, v_r; wire v_done, v_busy;
     wire [12:0] v_sp_raddr, v_sp_waddr; wire v_sp_re, v_sp_we; wire [31:0] v_sp_wdata;
     wire v_xb_we; wire [13:0] v_xb_waddr; wire [7:0] v_xb_wdata;
-    // MXU wires
     wire m_start; wire [20:0] m_base; wire [15:0] m_rows, m_rstride; wire [9:0] m_rwords, m_xbase;
-    wire [1:0] m_fmt; wire m_hdr, m_argmax, m_accum; wire [31:0] m_xscale, m_rscale; wire [12:0] m_out;
+    wire [1:0] m_fmt; wire m_hdr, m_argmax, m_accum, m_ring; wire [31:0] m_xscale, m_rscale; wire [12:0] m_out;
     wire [13:0] m_ncols; wire m_done, m_busy; wire [15:0] m_samp;
-    wire m_sd_valid; wire [20:0] m_sd_addr; wire [8:0] m_sd_len;
+    wire m_sd_valid; wire [20:0] m_sd_addr; wire [8:0] m_sd_len; wire m_radv; wire [8:0] m_radv_len;
     wire [9:0] m_xb_raddr; wire m_sp_we, m_sp_re; wire [12:0] m_sp_waddr, m_sp_raddr; wire [31:0] m_sp_wdata;
-    // DMA wires
     wire d_start; wire [3:0] d_mode; wire [20:0] d_addr; wire [13:0] d_local, d_n; wire [15:0] d_stride;
-    wire [1:0] d_fmt; wire [31:0] d_sval; wire [15:0] d_pos; wire d_done, d_busy;
+    wire [1:0] d_fmt; wire [31:0] d_sval; wire [15:0] d_pos; wire d_done, d_busy, d_ring;
     wire d_sd_valid, d_sd_we; wire [20:0] d_sd_addr; wire [8:0] d_sd_len; wire [3:0] d_sd_wbe; wire [31:0] d_sd_wdata;
+    wire d_radv; wire [8:0] d_radv_len;
     wire d_sp_we; wire [12:0] d_sp_waddr, d_sp_raddr; wire [31:0] d_sp_wdata; wire [9:0] d_xb_raddr;
+
+    // ------------------------------------------------------ weight ring
+    wire [20:0] ring_base; wire [4:0] ring_lg; wire ring_reset; wire [31:0] ring_written;
+    reg  [31:0] ring_read;                       // words consumed by MXU/DMA since 'Q'
+    wire [20:0] ring_mask  = (21'd1 << ring_lg) - 21'd1;
+    wire [20:0] ring_pos   = ring_base + (ring_read[20:0] & ring_mask);
+    wire [31:0] ring_fill  = ring_written - ring_read;
+    wire [23:0] ring_avail = (ring_fill > 32'h00FFFFFF) ? 24'hFFFFFF : ring_fill[23:0];
+    reg         credit_valid; reg [15:0] credit_msg;
+    always @(posedge sclk) begin
+        credit_valid <= 1'b0;
+        if (rst || ring_reset) ring_read <= 32'd0;
+        else if (m_radv || d_radv) begin
+            ring_read <= ring_read + (m_radv ? m_radv_len : d_radv_len);
+            if ((ring_read[25:12]) != ((ring_read + (m_radv ? m_radv_len : d_radv_len)) >> 12)) begin
+                credit_valid <= 1'b1;
+                credit_msg   <= {2'b10, ((ring_read + (m_radv ? m_radv_len : d_radv_len)) >> 12)};
+            end
+        end
+    end
 
     ctrl u_ctrl (
         .clk(sclk), .rst(rst), .run_start(run_start), .run_plen(run_plen), .run_ngen(run_ngen),
@@ -134,10 +154,10 @@ module tllm_top #(
         .v_done(v_done), .v_r(v_r),
         .m_start(m_start), .m_base(m_base), .m_rows(m_rows), .m_rwords(m_rwords), .m_rstride(m_rstride),
         .m_fmt(m_fmt), .m_hdr(m_hdr), .m_xscale(m_xscale), .m_rscale(m_rscale), .m_xbase(m_xbase),
-        .m_out(m_out), .m_argmax(m_argmax), .m_accum(m_accum), .m_ncols(m_ncols),
+        .m_out(m_out), .m_argmax(m_argmax), .m_accum(m_accum), .m_ncols(m_ncols), .m_ring(m_ring),
         .m_done(m_done), .m_samp(m_samp),
         .d_start(d_start), .d_mode(d_mode), .d_addr(d_addr), .d_local(d_local), .d_n(d_n),
-        .d_stride(d_stride), .d_fmt(d_fmt), .d_sval(d_sval), .d_pos(d_pos), .d_done(d_done),
+        .d_stride(d_stride), .d_fmt(d_fmt), .d_sval(d_sval), .d_pos(d_pos), .d_ring(d_ring), .d_done(d_done),
         .unit(unit), .cyc_total(cyc_total), .cyc_vpu(cyc_vpu), .cyc_mxu(cyc_mxu), .cyc_dma(cyc_dma), .pos(pos));
 
     vpu #(.AW(13)) u_vpu (
@@ -148,59 +168,67 @@ module tllm_top #(
         .sp_we(v_sp_we), .sp_waddr(v_sp_waddr), .sp_wdata(v_sp_wdata),
         .xb_we(v_xb_we), .xb_waddr(v_xb_waddr), .xb_wdata(v_xb_wdata));
 
+    // SDRAM masters: host (tag 0) and the controller's active unit (tag 1)
+    localparam [1:0] T_HOST = 2'd0, T_UNIT = 2'd1;
+    wire u_is_mxu = (unit == 2'd2);
+    wire u_is_dma = (unit == 2'd3);
+    wire        h_sd_valid, h_sd_we; wire [20:0] h_sd_addr; wire [8:0] h_sd_len; wire [31:0] h_sd_wdata;
+    wire        u_valid = u_is_mxu ? m_sd_valid : (u_is_dma ? d_sd_valid : 1'b0);
+    reg         last_host;                       // round robin
+    wire        grant_h = h_sd_valid && (!u_valid || !last_host);
+    wire        grant_u = u_valid && !grant_h;
+    always @(posedge sclk) if (rst) last_host <= 1'b0;
+        else if (sd_valid && sd_ready) last_host <= grant_h;
+
     mxu u_mxu (
         .clk(sclk), .rst(rst), .start(m_start), .base(m_base), .rows(m_rows), .rwords(m_rwords),
         .rstride(m_rstride), .fmt(m_fmt), .hdr(m_hdr), .xscale(m_xscale), .rscale(m_rscale),
         .xbase(m_xbase), .out(m_out), .argmax(m_argmax), .accum(m_accum), .ncols(m_ncols),
+        .ring(m_ring), .ring_pos(ring_pos), .ring_avail(ring_avail), .ring_adv(m_radv), .ring_adv_len(m_radv_len),
         .busy(m_busy), .done(m_done), .samp(m_samp),
-        .sd_valid(m_sd_valid), .sd_ready(sd_ready && unit == 2'd2), .sd_addr(m_sd_addr), .sd_len(m_sd_len),
-        .sd_rvalid(sd_rvalid && unit == 2'd2), .sd_rdata(sd_rdata),
+        .sd_valid(m_sd_valid), .sd_ready(sd_ready && u_is_mxu && grant_u), .sd_addr(m_sd_addr), .sd_len(m_sd_len),
+        .sd_rvalid(sd_rvalid && rd_tag == T_UNIT && u_is_mxu), .sd_rdata(sd_rdata),
         .xb_raddr(m_xb_raddr), .xb_rdata(xr_data),
         .sp_we(m_sp_we), .sp_waddr(m_sp_waddr), .sp_wdata(m_sp_wdata),
         .sp_re(m_sp_re), .sp_raddr(m_sp_raddr), .sp_rdata(sp_rdata));
 
     dma u_dma (
         .clk(sclk), .rst(rst), .start(d_start), .mode(d_mode), .addr(d_addr), .local_(d_local), .n(d_n),
-        .stride(d_stride), .fmt(d_fmt), .sval(d_sval), .pos(d_pos), .busy(d_busy), .done(d_done),
-        .sd_valid(d_sd_valid), .sd_ready(sd_ready && unit == 2'd3), .sd_we(d_sd_we), .sd_addr(d_sd_addr),
-        .sd_len(d_sd_len), .sd_wbe(d_sd_wbe), .sd_rvalid(sd_rvalid && unit == 2'd3), .sd_rdata(sd_rdata),
-        .sd_wreq(sd_wreq && unit == 2'd3), .sd_wdata(d_sd_wdata),
+        .stride(d_stride), .fmt(d_fmt), .sval(d_sval), .pos(d_pos),
+        .ring(d_ring), .ring_pos(ring_pos), .ring_avail(ring_avail), .ring_adv(d_radv), .ring_adv_len(d_radv_len),
+        .busy(d_busy), .done(d_done),
+        .sd_valid(d_sd_valid), .sd_ready(sd_ready && u_is_dma && grant_u), .sd_idle(sd_ready), .sd_we(d_sd_we), .sd_addr(d_sd_addr),
+        .sd_len(d_sd_len), .sd_wbe(d_sd_wbe), .sd_rvalid(sd_rvalid && rd_tag == T_UNIT && u_is_dma),
+        .sd_rdata(sd_rdata), .sd_wreq(sd_wreq && wr_tag == T_UNIT && u_is_dma), .sd_wdata(d_sd_wdata),
         .sp_we(d_sp_we), .sp_waddr(d_sp_waddr), .sp_wdata(d_sp_wdata), .sp_raddr(d_sp_raddr),
         .sp_rdata(sp_rdata), .xb_raddr(d_xb_raddr), .xb_rdata(xr_data));
 
-    // ------------------------------------------------------- host interface
-    wire        h_sd_valid, h_sd_we; wire [20:0] h_sd_addr; wire [8:0] h_sd_len; wire [31:0] h_sd_wdata;
-    wire [7:0]  h_tx_d; wire h_tx_v; wire h_busy;
-    wire        h_im_we, h_pr_we; wire [9:0] h_im_waddr, h_pr_waddr; wire [127:0] h_im_wdata; wire [15:0] h_pr_wdata;
-    wire        h_run_start; wire [15:0] h_plen, h_ngen;
     host_if u_host (
         .clk(sclk), .rst(rst), .rxd(rxd), .rxv(rxv),
-        .tx_d(h_tx_d), .tx_v(h_tx_v), .tx_room(txq_r),
+        .tx_d(txq_d), .tx_v(txq_v), .tx_room(txq_r),
         .running(running), .tok_valid(tok_valid), .tok_out(tok_out),
-        .run_start(h_run_start), .run_plen(h_plen), .run_ngen(h_ngen),
+        .credit_valid(credit_valid), .credit_msg(credit_msg),
+        .run_start(run_start), .run_plen(run_plen), .run_ngen(run_ngen),
         .stats({cyc_dma, cyc_mxu, cyc_vpu, cyc_total}),
-        .im_we(h_im_we), .im_waddr(h_im_waddr), .im_wdata(h_im_wdata),
-        .pr_we(h_pr_we), .pr_waddr(h_pr_waddr), .pr_wdata(h_pr_wdata),
-        .sd_valid(h_sd_valid), .sd_ready(sd_ready && !running), .sd_we(h_sd_we), .sd_addr(h_sd_addr),
-        .sd_len(h_sd_len), .sd_rvalid(sd_rvalid && !running), .sd_rdata(sd_rdata),
-        .sd_wreq(sd_wreq && !running), .sd_wdata(h_sd_wdata), .busy(h_busy));
-    always @(*) begin
-        txq_d = h_tx_d; txq_v = h_tx_v;
-        im_we = h_im_we; im_waddr = h_im_waddr; im_wdata = h_im_wdata;
-        pr_we = h_pr_we; pr_waddr = h_pr_waddr; pr_wdata = h_pr_wdata;
-        run_start = h_run_start; run_plen = h_plen; run_ngen = h_ngen;
-    end
+        .im_we(im_we), .im_waddr(im_waddr), .im_wdata(im_wdata),
+        .pr_we(pr_we), .pr_waddr(pr_waddr), .pr_wdata(pr_wdata),
+        .ring_base(ring_base), .ring_lg(ring_lg), .ring_reset(ring_reset), .ring_written(ring_written),
+        .sd_valid(h_sd_valid), .sd_ready(sd_ready && grant_h), .sd_we(h_sd_we), .sd_addr(h_sd_addr),
+        .sd_len(h_sd_len), .sd_rvalid(sd_rvalid && rd_tag == T_HOST), .sd_rdata(sd_rdata),
+        .sd_wreq(sd_wreq && wr_tag == T_HOST), .sd_wdata(h_sd_wdata), .busy());
 
-    // SDRAM arbitration: the controller's active unit owns it while running
+    // SDRAM command mux and write-data mux (by the tag of the write in progress)
     always @(*) begin
-        case (running ? unit : 2'd0)
-            2'd2: begin sd_valid = m_sd_valid; sd_we = 1'b0; sd_addr = m_sd_addr; sd_len = m_sd_len;
-                        sd_wbe = 4'hF; sd_wdata = 32'd0; end
-            2'd3: begin sd_valid = d_sd_valid; sd_we = d_sd_we; sd_addr = d_sd_addr; sd_len = d_sd_len;
-                        sd_wbe = d_sd_wbe; sd_wdata = d_sd_wdata; end
-            default: begin sd_valid = h_sd_valid && !running; sd_we = h_sd_we; sd_addr = h_sd_addr;
-                        sd_len = h_sd_len; sd_wbe = 4'hF; sd_wdata = h_sd_wdata; end
-        endcase
+        if (grant_h) begin
+            sd_valid = 1'b1; sd_we = h_sd_we; sd_addr = h_sd_addr; sd_len = h_sd_len; sd_wbe = 4'hF; sd_tag = T_HOST;
+        end else if (grant_u && u_is_mxu) begin
+            sd_valid = 1'b1; sd_we = 1'b0; sd_addr = m_sd_addr; sd_len = m_sd_len; sd_wbe = 4'hF; sd_tag = T_UNIT;
+        end else if (grant_u && u_is_dma) begin
+            sd_valid = 1'b1; sd_we = d_sd_we; sd_addr = d_sd_addr; sd_len = d_sd_len; sd_wbe = d_sd_wbe; sd_tag = T_UNIT;
+        end else begin
+            sd_valid = 1'b0; sd_we = 1'b0; sd_addr = 21'd0; sd_len = 9'd1; sd_wbe = 4'hF; sd_tag = T_HOST;
+        end
+        sd_wdata = (wr_tag == T_HOST) ? h_sd_wdata : d_sd_wdata;
     end
     // SCRATCH / XBUF port muxes
     always @(*) begin
@@ -233,5 +261,5 @@ module tllm_top #(
         end
     end
 
-    assign led = ~{running, sd_init, unit, 2'b00};
+    assign led = ~{running, sd_init, unit, ring_avail != 0, 1'b0};
 endmodule

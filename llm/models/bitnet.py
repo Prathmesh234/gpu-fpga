@@ -122,7 +122,7 @@ class Bitnet:
     """BitNet b1.58 forward pass; matmuls through quant.linear (exact int8 x ternary)."""
 
     def __init__(self, which="large", master_dtype="float32", lm_head: WeightQuant | None = None,
-                 kv_bits=None, attn_int8=False, compact=None):
+                 kv_bits=None, attn_int8=False, compact=None, quant_embed=False):
         d = which if os.path.isdir(which) else os.path.join(CACHE, REPOS[which])
         self.cfg = cfg = BitnetConfig.from_json(os.path.join(d, "config.json"))
         compact = True if compact is None else compact   # int8 storage, fp32 per matmul
@@ -132,10 +132,12 @@ class Bitnet:
             if master_dtype == "float16" else (lambda a: a.astype(np.float32))
         self.embed = to_master(t("model.embed_tokens.weight"))          # (V, hidden)
         self.final_norm = to_master(t("model.norm.weight"))
-        # lm_head is a plain nn.Linear tied to the embedding (full precision);
-        # optionally quantize the tied table to model a low-bit classifier on the
-        # board (stored once: the embedding lookup then reads the same rows)
+        # lm_head is a plain nn.Linear tied to the embedding (full precision).
+        # lm_head=WeightQuant(...) quantizes the classifier only; the embedding
+        # lookup stays an fp32 row (what llm/ref/compile_bitnet.py streams).
+        # quant_embed=True also reads the lookup from the quantized table.
         self.lm_head = self.embed if lm_head is None else quantize_weight(self.embed, lm_head)
+        self.quant_embed = quant_embed and lm_head is not None
         self.act_bits_head = None if lm_head is None else 8
         self.layers = []
         for i in range(cfg.n_layers):
@@ -187,8 +189,7 @@ class Bitnet:
         tokens = np.asarray(tokens)
         B, T = tokens.shape
         H, hd, eps = cfg.n_heads, cfg.head_size, cfg.rms_eps
-        x = (self.lm_head.dequant(rows=tokens) if isinstance(self.lm_head, QTensor)
-             else self.embed[tokens])
+        x = self.lm_head.dequant(rows=tokens) if self.quant_embed else self.embed[tokens]
         pos = np.arange(pos0, pos0 + T)
         S = pos0 + T
         mask = np.arange(S)[None, :] > pos[:, None]

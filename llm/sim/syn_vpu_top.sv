@@ -1,12 +1,12 @@
 `default_nettype none
 // Synthesis-only wrapper for a standalone resource / Fmax check of the VPU:
-//   NOPACK=1 FREQ=100 SRCS="rtl/vpu_synth_top.sv rtl/vpu.sv rtl/fp32_units.sv rtl/fp32_tables.sv rtl/pll.sv" \
-//     bash llm/build.sh vpu_synth_top vpu_syn
+//   NOPACK=1 FREQ=100 SRCS="sim/syn_vpu_top.sv rtl/vpu.sv rtl/fp32_units.sv rtl/fp32_tables.sv rtl/pll.sv" \
+//     bash llm/build.sh syn_vpu_top vpu_syn
 // The VPU is clocked from sys_pll (rtl/pll.sv) like the real top level.
 // Commands and SCRATCH read data come from xorshift generators, every output
 // is folded into the LEDs, so nothing can be optimised away. No SCRATCH /
 // XBUF memories are instantiated (those belong to the top level).
-module vpu_synth_top #(parameter integer PLL_MHZ = 99) (
+module syn_vpu_top #(parameter integer PLL_MHZ = 99) (
     input  wire       clk,
     input  wire       uart_rx_in,
     output wire       uart_tx_out,

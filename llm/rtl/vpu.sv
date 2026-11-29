@@ -99,12 +99,13 @@ module vpu #(parameter integer AW = 13) (
     reg [AW-1:0] c_b;
     reg [1:0]    c_ds, c_as, c_bs;
     reg          c_bswap;
-    reg [31:0]   c_s, c_t;
+    reg [31:0]   c_s;                          // s (SFU operand, SMUL x)
+    reg [31:0]   fa_xs, fa_ys, fm_ys;          // per-op scalar operands (fixed for the command)
     reg [13:0]   n_eff, issued;
-    reg [1:0]    iic;
+    reg [1:0]    iic, c_ii;
     reg          running;
-    reg [SHN:1]  sh;
-    reg [SHN:1]  pmask;                        // taps of the current op's per-element events
+    reg [SHN:1]  sh;                           // sh[k]: an element was issued k cycles ago
+    reg [5:0]    since, last;                  // cycles since the last issue / op's last tap
     reg [AW-1:0] cnt_a1, cnt_a2, cnt_b, cnt_d;
     reg [13:0]   cnt_x;
 
@@ -124,6 +125,7 @@ module vpu #(parameter integer AW = 13) (
     wire is_smul = (c_op == O_SMUL);
     wire is_sadd = (c_op == O_SADD);
     wire is_ring = is_sum | is_sq;
+    wire is_scal = is_srsq | is_srcp | is_smul | is_sadd;
 
     function automatic [1:0] ii_of(input [5:0] o);
         case (o)
@@ -132,7 +134,7 @@ module vpu #(parameter integer AW = 13) (
             default:                       ii_of = 2'd1;
         endcase
     endfunction
-    function automatic integer last_of(input [5:0] o);   // last per-element tap
+    function automatic [5:0] last_of(input [5:0] o);     // last per-element tap of op o
         case (o)
             O_ADD, O_SUB, O_ADDS: last_of = T_ADD_WR;
             O_MUL, O_MULS:        last_of = T_MUL_WR;
@@ -145,7 +147,7 @@ module vpu #(parameter integer AW = 13) (
             O_SUMSQ:              last_of = T_SQ_X;
             O_SRSQRT, O_SRECIP, O_SMUL: last_of = LS;
             O_SADD:               last_of = LA;
-            default:              last_of = 0;
+            default:              last_of = 6'd0;
         endcase
     endfunction
     function automatic known_op(input [5:0] o);
@@ -159,7 +161,6 @@ module vpu #(parameter integer AW = 13) (
         scalar_op = (o == O_SRSQRT) | (o == O_SRECIP) | (o == O_SMUL) | (o == O_SADD);
     endfunction
 
-    reg [1:0] c_ii;
     wire iss = running & (issued != n_eff) & (iic == 2'd0);
 
     // ---- datapath registers
@@ -184,36 +185,35 @@ module vpu #(parameter integer AW = 13) (
     wire        cb_iss = cb_on & (cb_s == 4'd0) & (cb_j <= 3'd6);
     wire        cb_fin = cb_on & (cb_j == 3'd6) & (cb_s == LA[3:0]);
     wire        ring_y_on = (rk >= 16'sd8);
+    wire        ring_tap = (is_sum & sh[T_SUM_X]) | (is_sq & sh[T_SQ_X]);
 
-    // ---- unit input selection
-    reg  [31:0] fa_x, fa_y, fm_x, fm_y, sfu_w;
-    reg         fm_l, sfu_go;
-    always @(*) begin
-        fa_x = opA; fa_y = sp_rdata;
-        if (is_add)       begin fa_x = opA; fa_y = (c_op == O_SUB) ? (sp_rdata ^ SIGN) : sp_rdata; end
-        else if (is_adds) begin fa_x = opA; fa_y = c_s; end
-        else if (is_exps) begin fa_x = opA; fa_y = c_s ^ SIGN; end
-        else if (is_mada) begin fa_x = fmul_out; fa_y = opA; end
-        else if (is_silu) begin fa_x = ONE; fa_y = sfu_out; end
-        else if (is_sadd) begin fa_x = c_s; fa_y = c_t; end
-        else if (is_ring) begin
-            fa_x = (is_sum ? sh[T_SUM_X] : sh[T_SQ_X]) ? (is_sum ? opA : fmul_out)
-                 : (cb_iss ? fadd_d2 : NEG0);
-            fa_y = ring_y_on ? fadd_d1 : NEG0;
-        end
-        fm_x = opA; fm_y = c_s; fm_l = 1'b0;
-        if (is_mul)       begin fm_x = opA; fm_y = sp_rdata; end
-        else if (is_sq)   begin fm_x = opA; fm_y = opA; end
-        else if (is_exps) begin fm_x = fadd_out; fm_l = 1'b1; end
-        else if (is_silu) begin
-            fm_x = sh[S_C3] ? fmul_out : {opA[31] ^ sh[S_C1], opA[30:0]};
-            fm_y = sh[S_C3] ? opA : sfu_d1;
-            fm_l = sh[S_C1];
-        end
-        else if (is_smul) begin fm_x = c_s; fm_y = c_t; end
-        sfu_go = is_exps | (is_silu & sh[S_D1]);
-        sfu_w  = is_silu ? fadd_d1 : c_s;
-    end
+    // ---- unit input selection: one-hot selects (static per op, registered at
+    //      start) plus the dynamic ring / SILUMUL terms, AND-OR multiplexed
+    reg  sx_opa, sx_fm, sx_sc, sy_rd, sy_sub, sy_opa, sy_sfu, sy_sc;
+    reg  mx_opa, mx_fa, mx_s, my_rd, my_sc, my_opa, r_fa, r_sfu, r_fm;
+    wire u3  = is_silu & sh[S_C3];              // SILUMUL fmul(silu, B)
+    wire sxa = sx_opa | (is_sum & sh[T_SUM_X]);
+    wire sxf = sx_fm  | (is_sq & sh[T_SQ_X]);
+    wire sxh = is_ring & cb_iss;
+    wire sxn = is_ring & ~ring_tap & ~cb_iss;
+    wire syq = is_ring & ring_y_on;
+    wire syn = is_ring & ~ring_y_on;
+    wire mxa = mx_opa & ~u3;
+    wire myo = my_opa | u3;
+    wire myu = is_silu & ~u3;
+    wire flip = is_silu & sh[S_C1];             // exp(-A)
+    wire [31:0] fa_x = ({32{sxa}} & opA) | ({32{sxf}} & fmul_out) | ({32{sx_sc}} & fa_xs) |
+                       ({32{sxh}} & fadd_d2) | {sxn, 31'd0};
+    wire [31:0] fa_y = ({32{sy_rd}} & (sp_rdata ^ {sy_sub, 31'd0})) | ({32{sy_opa}} & opA) |
+                       ({32{sy_sfu}} & sfu_out) | ({32{sy_sc}} & fa_ys) | ({32{syq}} & fadd_d1) | {syn, 31'd0};
+    wire [31:0] fm_x = ({32{mxa}} & {opA[31] ^ flip, opA[30:0]}) | ({32{mx_fa}} & fadd_out) |
+                       ({32{u3}} & fmul_out) | ({32{mx_s}} & c_s);
+    wire [31:0] fm_y = ({32{my_rd}} & sp_rdata) | ({32{my_sc}} & fm_ys) | ({32{myo}} & opA) |
+                       ({32{myu}} & sfu_d1);
+    wire        fm_l = is_exps | flip;
+    wire        sfu_go = is_exps | (is_silu & sh[S_D1]);
+    wire [31:0] sfu_w = is_silu ? fadd_d1 : c_s;
+    wire [31:0] res = ({32{r_fa}} & fadd_out) | ({32{r_sfu}} & sfu_out) | ({32{r_fm}} & fmul_out);
 
     fp32_add u_add (.clk(clk), .x(fa_x), .y(fa_y), .z(fadd_out));
     fp32_mul u_mul (.clk(clk), .x(fm_x), .y(fm_y), .lmode(fm_l), .z(fmul_out),
@@ -223,7 +223,7 @@ module vpu #(parameter integer AW = 13) (
     fp32_ftoi8 u_q8 (.v(fmul_out), .q(q8));
 
     // ---- per-element events
-    wire ev_ra1 = iss & ~scalar_op(c_op);
+    wire ev_ra1 = iss & ~is_scal;
     wire ev_ra2 = is_silu & sh[S_RA2];
     wire ev_rb  = ((is_add | is_mul) & sh[1]) | (is_mada & sh[T_MA_RB]) | (is_silu & sh[S_RB]);
     wire ev_wr  = ((is_add | is_adds) & sh[T_ADD_WR]) | ((is_mul | is_muls) & sh[T_MUL_WR]) |
@@ -231,13 +231,12 @@ module vpu #(parameter integer AW = 13) (
     wire ev_xb  = is_q8 & sh[T_Q_XB];
     wire ev_cmp = is_max & sh[T_OP];
     wire ev_rc  = ((is_srsq | is_srcp | is_smul) & sh[LS]) | (is_sadd & sh[LA]);
-    wire [31:0] wdata = (is_add | is_adds | is_mada) ? fadd_out : is_exps ? sfu_out : fmul_out;
-    wire [31:0] rcdata = (is_srsq | is_srcp) ? sfu_out : is_smul ? fmul_out : fadd_out;
 
     // MAX / ABSMAX: total order on FTZ'd bit patterns
     reg  [31:0] acc;
+    reg         c_abs;
     wire [31:0] xf = (opA[30:23] == 8'd0) ? {opA[31], 31'd0} : opA;
-    wire [31:0] xc = (c_op == O_ABSMAX) ? {1'b0, xf[30:0]} : xf;
+    wire [31:0] xc = {xf[31] & ~c_abs, xf[30:0]};
     wire        gt = (xc[31] != acc[31]) ? acc[31]
                    : (xc[31] ? (xc[30:0] < acc[30:0]) : (xc[30:0] > acc[30:0]));
 
@@ -252,18 +251,19 @@ module vpu #(parameter integer AW = 13) (
     assign xb_we = xwe_q;  assign xb_waddr = xa_q;   assign xb_wdata = xd_q;
 
     wire [AW-1:0] b_addr = c_b + (cnt_b ^ {{(AW-1){1'b0}}, c_bswap});
-    wire          el_fin = running & ~is_ring & (issued == n_eff) & ~iss & ((sh & pmask) == {SHN{1'b0}});
+    wire          el_fin = running & ~is_ring & (issued == n_eff) & ~iss & (since > last);
     wire          finish = el_fin | (running & is_ring & cb_fin);
     wire [AW+13:0] dst_ext = {14'd0, dst};
+    wire          op_sum = (op == O_ADD) | (op == O_SUB) | (op == O_ADDS) | (op == O_MULADD) | (op == O_SADD);
+    wire          op_sfu = (op == O_EXPS) | (op == O_SRSQRT) | (op == O_SRECIP);
 
-    integer k;
     always @(posedge clk) begin
         done  <= 1'b0;
         re_q  <= ev_ra1 | ev_ra2 | ev_rb;
         ra_q  <= ev_ra2 ? cnt_a2 : ev_rb ? b_addr : cnt_a1;
         we_q  <= ev_wr;
         wa_q  <= cnt_d;
-        wd_q  <= wdata;
+        wd_q  <= res;
         xwe_q <= ev_xb;
         xa_q  <= cnt_x;
         xd_q  <= q8;
@@ -273,8 +273,10 @@ module vpu #(parameter integer AW = 13) (
         if (ev_wr)  cnt_d  <= cnt_d  + {{(AW-2){1'b0}}, c_ds};
         if (ev_xb)  cnt_x  <= cnt_x  + 14'd1;
         if (ev_cmp && gt) acc <= xc;
-        if (ev_rc) r <= rcdata;
+        if (ev_rc) r <= res;
         sh <= {sh[SHN-1:1], iss};
+        if (iss) since <= 6'd1;
+        else if (since != 6'h3F) since <= since + 6'd1;
         if (iss) begin
             issued <= issued + 14'd1;
             iic <= (c_ii == 2'd1) ? 2'd0 : 2'd1;
@@ -300,11 +302,33 @@ module vpu #(parameter integer AW = 13) (
             busy    <= 1'b1;
             running <= 1'b1;
             c_op <= op; c_b <= b; c_ds <= ds; c_as <= as_; c_bs <= bs; c_bswap <= bswap;
-            c_s <= s; c_t <= t;
+            c_s <= s; c_abs <= (op == O_ABSMAX);
+            fa_xs <= (op == O_SILU) ? ONE : s;
+            fa_ys <= (op == O_SADD) ? t : (op == O_EXPS) ? (s ^ SIGN) : s;
+            fm_ys <= (op == O_SMUL) ? t : s;
+            sx_opa <= (op == O_ADD) | (op == O_SUB) | (op == O_ADDS) | (op == O_EXPS);
+            sx_fm  <= (op == O_MULADD);
+            sx_sc  <= (op == O_SADD) | (op == O_SILU);
+            sy_rd  <= (op == O_ADD) | (op == O_SUB);
+            sy_sub <= (op == O_SUB);
+            sy_opa <= (op == O_MULADD);
+            sy_sfu <= (op == O_SILU);
+            sy_sc  <= (op == O_ADDS) | (op == O_EXPS) | (op == O_SADD);
+            mx_opa <= (op == O_MUL) | (op == O_MULS) | (op == O_MULADD) | (op == O_QUANT8) |
+                      (op == O_SUMSQ) | (op == O_SILU);
+            mx_fa  <= (op == O_EXPS);
+            mx_s   <= (op == O_SMUL);
+            my_rd  <= (op == O_MUL);
+            my_sc  <= (op == O_MULS) | (op == O_MULADD) | (op == O_QUANT8) | (op == O_SMUL);
+            my_opa <= (op == O_SUMSQ);
+            r_fa   <= op_sum;
+            r_sfu  <= op_sfu;
+            r_fm   <= ~op_sum & ~op_sfu;
             c_ii <= ii_of(op);
+            last <= last_of(op);
+            since <= 6'h3F;
             n_eff <= scalar_op(op) ? 14'd1 : known_op(op) ? n : 14'd0;
             issued <= 14'd0; iic <= 2'd0;
-            for (k = 1; k <= SHN; k = k + 1) pmask[k] <= (k <= last_of(op));
             cnt_a1 <= a; cnt_a2 <= a; cnt_b <= {AW{1'b0}}; cnt_d <= dst; cnt_x <= dst_ext[13:0];
             r <= 32'd0;
             acc <= (op == O_MAX) ? NEG_INF : 32'd0;
@@ -316,7 +340,7 @@ module vpu #(parameter integer AW = 13) (
         if (rst) begin
             busy <= 1'b0; done <= 1'b0; running <= 1'b0; sh <= {SHN{1'b0}};
             re_q <= 1'b0; we_q <= 1'b0; xwe_q <= 1'b0; cb_on <= 1'b0; c_op <= 6'h3F;
-            n_eff <= 14'd0; issued <= 14'd0; iic <= 2'd0;
+            n_eff <= 14'd0; issued <= 14'd0; iic <= 2'd0; since <= 6'h3F; last <= 6'd0;
         end
     end
 

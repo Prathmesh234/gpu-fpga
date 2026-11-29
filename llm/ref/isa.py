@@ -9,7 +9,10 @@ Scalar registers s0..s15 (s0 always reads 0). Special values the controller
 keeps: POS, TOK, PLEN, NGEN, SAMP (last argmax index).
 """
 
-OP_NOP, OP_VOP, OP_MXU, OP_DMA, OP_SETS, OP_END, OP_SETH, OP_LOOP = 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07
+OP_NOP, OP_VOP, OP_MXU, OP_DMA, OP_SETS, OP_END, OP_SETH, OP_LOOP, OP_LOOPL = 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08
+
+# MXU / DMA base == RING: read the next words of the host weight stream (SDRAM ring)
+RING = 0x1FFFFF
 
 COMMON = {"op": (127, 120), "skip": (119, 119)}
 
@@ -91,10 +94,13 @@ DMA_LOAD, DMA_STORE, DMA_DEQ, DMA_XROW, DMA_SCATTER, DMA_SREG = 0, 1, 2, 3, 4, 5
 SETS_FIELDS = {"r": (118, 115), "imm": (31, 0)}
 
 # ---- SETH: strides for head-loop (H) relative addressing --------------------
-SETH_FIELDS = {"hs_scr": (118, 106), "hs_xb": (105, 93), "hs_sd": (92, 72), "kvshift": (71, 69)}
+SETH_FIELDS = {"hs_scr": (118, 106), "hs_xb": (105, 93), "hs_sd": (92, 72), "kvshift": (71, 69),
+               "ls_sd": (68, 48)}
+# base_kv offset = (H >> kvshift) * hs_sd + L * ls_sd
 
 # ---- LOOP: run the next `len` instructions `count` times, H = 0..count-1 ----
-# (no nesting; H reads 0 outside a loop)
+# LOOPL: the same with the outer register L; a LOOP may sit inside a LOOPL body.
+# H and L read 0 outside their loops.
 LOOP_FIELDS = {"count": (118, 103), "len": (102, 93)}
 
 
@@ -115,7 +121,7 @@ def _get(word, field):
 
 FIELDS_BY_OP = {OP_VOP: VOP_FIELDS, OP_MXU: MXU_FIELDS, OP_DMA: DMA_FIELDS,
                 OP_SETS: SETS_FIELDS, OP_END: {}, OP_NOP: {}, OP_SETH: SETH_FIELDS,
-                OP_LOOP: LOOP_FIELDS}
+                OP_LOOP: LOOP_FIELDS, OP_LOOPL: LOOP_FIELDS}
 
 
 def encode(op, skip=0, **kw):

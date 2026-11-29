@@ -54,6 +54,7 @@ module ctrl #(
     output reg  [12:0] m_out,
     output reg         m_argmax, m_accum,
     output reg  [13:0] m_ncols,
+    output reg         m_ring,
     input  wire        m_done,
     input  wire [15:0] m_samp,
     // DMA
@@ -66,6 +67,7 @@ module ctrl #(
     output reg  [1:0]  d_fmt,
     output reg  [31:0] d_sval,
     output wire [15:0] d_pos,
+    output reg         d_ring,
     input  wire        d_done,
 
     output reg  [1:0]  unit,            // 0 none, 1 VPU, 2 MXU, 3 DMA
@@ -73,7 +75,8 @@ module ctrl #(
     output reg  [15:0] pos
 );
     localparam OP_NOP = 8'h00, OP_VOP = 8'h01, OP_MXU = 8'h02, OP_DMA = 8'h03,
-               OP_SETS = 8'h04, OP_END = 8'h05, OP_SETH = 8'h06, OP_LOOP = 8'h07;
+               OP_SETS = 8'h04, OP_END = 8'h05, OP_SETH = 8'h06, OP_LOOP = 8'h07, OP_LOOPL = 8'h08;
+    localparam [20:0] RING = 21'h1FFFFF;
     localparam VOP_QUANT8 = 6'd24;
     localparam DMA_XROW = 4'd3, DMA_SCATTER = 4'd4;
 
@@ -86,19 +89,22 @@ module ctrl #(
     // POS/TOK products, registered in S_PREP (one cycle before S_ISSUE)
     reg [20:0] p_mul, t_mul;
     // head loop
-    reg        in_loop;
-    reg [IMEM_AW-1:0] lp_start, lp_end;
-    reg [15:0] lp_count, H;
+    reg        in_loop, in_loopl;
+    reg [IMEM_AW-1:0] lp_start, lp_end, ll_start, ll_end;
+    reg [15:0] lp_count, H, ll_count, L;
     reg [12:0] hs_scr, hs_xb;
-    reg [20:0] hs_sd;
+    reg [20:0] hs_sd, ls_sd;
     reg [2:0]  kvshift;
     reg [12:0] h_scr, h_xb;     // registered H*stride products
-    reg [20:0] h_sd;
+    reg [20:0] h_sd;            // (H >> kvshift)*hs_sd + L*ls_sd
     wire [15:0] hkv = H >> kvshift;
+    reg [20:0] hk_prod, l_prod;
     always @(posedge clk) begin
-        h_scr <= H[12:0] * hs_scr;
-        h_xb  <= H[12:0] * hs_xb;
-        h_sd  <= hkv[12:0] * hs_sd;
+        h_scr   <= H[12:0] * hs_scr;
+        h_xb    <= H[12:0] * hs_xb;
+        hk_prod <= hkv[12:0] * hs_sd;
+        l_prod  <= L[12:0] * ls_sd;
+        h_sd    <= hk_prod + l_prod;
     end
 
     wire [7:0] op   = ins[`C_OP];
@@ -111,12 +117,20 @@ module ctrl #(
     integer i;
 
     // advance the pc, honouring an active head loop
+    // inner loop closes first; when it is done (or absent) the outer loop is checked
     task automatic advance;
         begin
-            if (in_loop && pc == lp_end) begin
-                if (H + 16'd1 < lp_count) begin H <= H + 16'd1; pc <= lp_start; end
-                else begin in_loop <= 1'b0; H <= 16'd0; pc <= pc + 1'b1; end
-            end else pc <= pc + 1'b1;
+            if (in_loop && pc == lp_end && (H + 16'd1 < lp_count)) begin
+                H <= H + 16'd1; pc <= lp_start;
+            end else begin
+                if (in_loop && pc == lp_end) begin in_loop <= 1'b0; H <= 16'd0; end
+                if (in_loopl && pc == ll_end && (L + 16'd1 < ll_count)) begin
+                    L <= L + 16'd1; pc <= ll_start;
+                end else begin
+                    if (in_loopl && pc == ll_end) begin in_loopl <= 1'b0; L <= 16'd0; end
+                    pc <= pc + 1'b1;
+                end
+            end
             st <= S_FETCH;
         end
     endtask
@@ -125,6 +139,7 @@ module ctrl #(
         v_start <= 1'b0; m_start <= 1'b0; d_start <= 1'b0; tok_valid <= 1'b0;
         if (rst) begin
             st <= S_IDLE; running <= 1'b0; unit <= 2'd0; in_loop <= 1'b0; H <= 0;
+            in_loopl <= 1'b0; L <= 0; ls_sd <= 0;
             hs_scr <= 0; hs_xb <= 0; hs_sd <= 0; kvshift <= 0;
             for (i = 0; i < 16; i = i + 1) sreg[i] <= 32'd0;
             cyc_total <= 0; cyc_vpu <= 0; cyc_mxu <= 0; cyc_dma <= 0; pos <= 0;
@@ -139,7 +154,7 @@ module ctrl #(
                 S_IDLE: if (run_start) begin
                     running <= 1'b1; pos <= 0; plen <= run_plen; ngen <= run_ngen; emitted <= 0;
                     cyc_total <= 0; cyc_vpu <= 0; cyc_mxu <= 0; cyc_dma <= 0;
-                    in_loop <= 1'b0; H <= 0;
+                    in_loop <= 1'b0; H <= 0; in_loopl <= 1'b0; L <= 0;
                     pr_raddr <= 0; st <= S_TOK0;
                 end
                 S_TOK0:  st <= S_TOK0B;
@@ -162,13 +177,19 @@ module ctrl #(
                         end
                         OP_SETH: begin
                             hs_scr <= ins[`H_HS_SCR]; hs_xb <= ins[`H_HS_XB];
-                            hs_sd <= ins[`H_HS_SD]; kvshift <= ins[`H_KVSHIFT];
+                            hs_sd <= ins[`H_HS_SD]; kvshift <= ins[`H_KVSHIFT]; ls_sd <= ins[`H_LS_SD];
                             advance();
                         end
                         OP_LOOP: begin
                             in_loop <= (ins[`L_COUNT] != 0) && (ins[`L_LEN] != 0);
                             H <= 16'd0; lp_count <= ins[`L_COUNT];
                             lp_start <= pc + 1'b1; lp_end <= pc + ins[`L_LEN];
+                            pc <= pc + 1'b1; st <= S_FETCH;
+                        end
+                        OP_LOOPL: begin
+                            in_loopl <= (ins[`L_COUNT] != 0) && (ins[`L_LEN] != 0);
+                            L <= 16'd0; ll_count <= ins[`L_COUNT];
+                            ll_start <= pc + 1'b1; ll_end <= pc + ins[`L_LEN];
                             pc <= pc + 1'b1; st <= S_FETCH;
                         end
                         OP_END: st <= S_END;
@@ -197,6 +218,7 @@ module ctrl #(
                             m_xbase <= ins[`M_XBASE] + (ins[`M_HEAD_H] ? h_xb[12:4] : 9'd0);
                             m_out   <= ins[`M_OUT] + (ins[`M_HEAD_H] ? h_scr : 13'd0);
                             m_argmax <= ins[`M_ARGMAX]; m_accum <= ins[`M_ACCUM];
+                            m_ring <= (ins[`M_BASE] == RING);
                             st <= S_WAIT;
                         end
                         OP_DMA: begin
@@ -208,6 +230,7 @@ module ctrl #(
                             d_n     <= ins[`D_NFP] ? (pos[13:0] + ins[`D_N]) : ins[`D_N];
                             d_stride <= ins[`D_STRIDE]; d_fmt <= ins[`D_FMT];
                             d_sval  <= sreg[ins[`D_SREG]];
+                            d_ring  <= (ins[`D_BASE] == RING);
                             st <= S_WAIT;
                         end
                         default: advance();
@@ -222,7 +245,7 @@ module ctrl #(
                     end
                 end
                 S_END: begin
-                    in_loop <= 1'b0; H <= 0;
+                    in_loop <= 1'b0; H <= 0; in_loopl <= 1'b0; L <= 0;
                     if ((pos + 16'd1) < plen) begin
                         pr_raddr <= pos[PR_AW-1:0] + 1'b1; st <= S_ENDTOK;
                     end else begin

@@ -52,5 +52,6 @@
 `define H_HS_XB 105:93
 `define H_HS_SD 92:72
 `define H_KVSHIFT 71:69
+`define H_LS_SD 68:48
 `define L_COUNT 118:103
 `define L_LEN 102:93

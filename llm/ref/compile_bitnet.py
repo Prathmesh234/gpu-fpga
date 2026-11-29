@@ -1,0 +1,343 @@
+"""Compile BitNet b1.58 (1bitLLM large / xl / 3B) for TLLM in *streamed* mode.
+
+Weights never live on the board: the host streams them into the SDRAM ring
+in program order every token (ring-mode MXU/DMA reads, base == isa.RING).
+What stays on the board: RoPE tables, constants, the KV cache, the FFN spill.
+
+Per token the host stream carries (see `Streamer.words`):
+    fp32 embedding row (D)
+    per layer: 8 fp32 constants (per-tensor weight scales),
+               input_layernorm (D),
+               per head h: q_h rows, k_h rows, v_h rows   (T2, Q/K rows permuted
+                          so HF rotate_half becomes adjacent-pair RoPE)
+               inner_attn_ln (D), o_proj rows (T2),
+               post_attention_layernorm (D),
+               per FFN chunk c: gate_c rows, up_c rows (T2), ffn_layernorm[c] (C)
+               down_proj rows (T2)
+    if a token is sampled at this position: final norm (D), lm_head rows
+    (I4 or I8 with per-row fp32 headers)
+
+Program: see `compile_bitnet`; docs/bitnet.md explains the numerics
+(per-head QKV, two-pass FFN normalisation: the RMSNorm factor cancels in the
+absmax quantisation, so only the dequant scale carries it).
+"""
+import math
+import os
+import sys
+
+import numpy as np
+
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, here)
+sys.path.insert(0, os.path.join(here, "..", "models"))
+import isa  # noqa: E402
+from fp32ops import f2u  # noqa: E402
+from compile_llama import Alloc, quant_rows, pack_rows  # noqa: E402
+from tern_pack import t2_words  # noqa: E402
+
+RING = isa.RING
+
+
+def rope_perm(hd):
+    """Row order turning HF rotate_half pairs (j, j+hd/2) into (2j, 2j+1)."""
+    half = hd // 2
+    p = np.empty(hd, dtype=np.int64)
+    p[0::2] = np.arange(half)
+    p[1::2] = np.arange(half) + half
+    return p
+
+
+def t2_matrix(q):
+    """ternary int matrix (rows, cols) -> uint32 T2 words, rows padded to 16."""
+    rows, cols = q.shape
+    nw = (cols + 15) // 16
+    pad = np.zeros((rows, nw * 16), dtype=np.int64)
+    pad[:, :cols] = q
+    return t2_words(pad.reshape(-1)).reshape(rows, nw)
+
+
+class BitnetProgram:
+    def __init__(self, model, max_seq=64, chunk=512, cls_fmt=isa.FMT_I4):
+        cfg = model.cfg
+        self.model, self.cfg = model, cfg
+        D, I, nl, nh, hd = cfg.hidden, cfg.intermediate, cfg.n_layers, cfg.n_heads, cfg.head_size
+        V = cfg.vocab_size
+        assert cfg.n_kv_heads == nh, "MHA only"
+        assert D % 16 == 0 and I % chunk == 0 and chunk % 16 == 0 and hd % 4 == 0
+        S = max_seq
+        nch = I // chunk
+        self.D, self.I, self.nl, self.nh, self.hd, self.V, self.S, self.C, self.nch = D, I, nl, nh, hd, V, S, chunk, nch
+        self.cls_fmt = cls_fmt
+
+        # ---------------- resident SDRAM image ----------------
+        sd = Alloc(1 << 21)
+        self.img = {}
+
+        def put(words):
+            base = sd.take(len(words))
+            self.img[base] = np.asarray(words, dtype=np.uint32)
+            return base
+        const = np.zeros(16, dtype=np.float32)
+        const[0] = 1.0
+        self.const_base = put(const.view(np.uint32))
+        # RoPE tables exactly as the reference: float32 pos * stored inv_freq
+        inv = model.inv_freq.astype(np.float32)
+        pos = np.arange(S).astype(np.float32)
+        fr = pos[:, None] * inv[None, :]
+        c, s_ = np.cos(fr).astype(np.float32), np.sin(fr).astype(np.float32)
+        rope = np.zeros((S, 2 * hd), dtype=np.float32)
+        rope[:, 0:hd:2] = c
+        rope[:, 1:hd:2] = c
+        rope[:, hd + 0::2] = -s_
+        rope[:, hd + 1::2] = s_
+        self.rope_base = put(rope.reshape(-1).view(np.uint32))
+        k_row = hd // 4 + 1
+        self.k_off, self.vt_off, self.vs_off = 0, S * k_row, S * k_row + hd * (S // 4)
+        self.blk = self.vs_off + S
+        self.kv_base = sd.take(nl * nh * self.blk)
+        self.spill = sd.take(I)
+        sd.take(0, align=256)
+        self.ring_base = sd.top
+        ring_words = (1 << 21) - self.ring_base
+        self.ring_log2 = int(math.floor(math.log2(ring_words)))
+        self.ring_size = 1 << self.ring_log2
+        assert self.ring_base % 256 == 0 and self.ring_base + self.ring_size <= (1 << 21)
+
+        # ---------------- streamed weights, prepared once ----------------
+        perm = rope_perm(hd)
+        self.layers = []
+        for L in model.layers:
+            e = {}
+            sc = np.zeros(8, dtype=np.float32)
+            for i, k in enumerate(("q", "k", "v", "o", "gate", "up", "down")):
+                sc[i] = L[k].scale[0, 0]
+            e["const"] = sc.view(np.uint32)
+            q = L["q"].q.astype(np.int64)
+            k = L["k"].q.astype(np.int64)
+            v = L["v"].q.astype(np.int64)
+            heads = []
+            for h in range(nh):
+                rows = slice(h * hd, (h + 1) * hd)
+                heads.append(np.concatenate([
+                    t2_matrix(q[rows][perm]).reshape(-1),
+                    t2_matrix(k[rows][perm]).reshape(-1),
+                    t2_matrix(v[rows]).reshape(-1)]))
+            e["qkv"] = np.concatenate(heads)
+            e["o"] = t2_matrix(L["o"].q.astype(np.int64)).reshape(-1)
+            g = L["gate"].q.astype(np.int64)
+            u = L["up"].q.astype(np.int64)
+            fw = np.asarray(L["ffn"], dtype=np.float32)
+            ch = []
+            for cc in range(nch):
+                rows = slice(cc * chunk, (cc + 1) * chunk)
+                ch.append(np.concatenate([t2_matrix(g[rows]).reshape(-1), t2_matrix(u[rows]).reshape(-1),
+                                          fw[rows].view(np.uint32)]))
+            e["ffn"] = np.concatenate(ch)
+            e["down"] = t2_matrix(L["down"].q.astype(np.int64)).reshape(-1)
+            for nm in ("input", "inner", "post"):
+                e[nm] = np.asarray(L[nm], dtype=np.float32).view(np.uint32)
+            self.layers.append(e)
+        self.final_norm = np.asarray(model.final_norm, dtype=np.float32).view(np.uint32)
+        qcls, scls = quant_rows(model.embed, cls_fmt)
+        self.cls_words, self.cls_nw = pack_rows(qcls, cls_fmt, scls)
+        self.embed = model.embed.astype(np.float32)
+        self._program()
+
+    # ------------------------------------------------------------------ stream
+    def words(self, pos, tok, plen):
+        """Words of the host weight stream for one position, in program order."""
+        out = [self.embed[tok].view(np.uint32)]
+        for e in self.layers:
+            out += [e["const"], e["input"], e["qkv"], e["inner"], e["o"], e["post"], e["ffn"], e["down"]]
+        if pos + 1 >= plen:
+            out += [self.final_norm, self.cls_words]
+        return out
+
+    def words_per_token(self, sampled=True):
+        n = self.D
+        for e in self.layers:
+            n += sum(len(e[k]) for k in ("const", "input", "qkv", "inner", "o", "post", "ffn", "down"))
+        if sampled:
+            n += self.D + len(self.cls_words)
+        return n
+
+    # ------------------------------------------------------------------ program
+    def _program(self):
+        D, I, nl, nh, hd, V, S, C, nch = self.D, self.I, self.nl, self.nh, self.hd, self.V, self.S, self.C, self.nch
+        sp = Alloc(8192)
+        X, XB, OUT = sp.take(D), sp.take(D), sp.take(D)
+        QH, KH, VH, T1, T2 = (sp.take(hd) for _ in range(5))
+        RC = sp.take(2 * hd)
+        RS = RC + hd
+        ATT, VSB = sp.take(S), sp.take(S)
+        H1, H3, WC = sp.take(C), sp.take(C), sp.take(C)
+        CONST, ONE = sp.take(8), sp.take(1)
+        AMARR, SSARR = sp.take(nch), sp.take(nch)
+        xa = Alloc(8192, align=16)
+        X0 = xa.take(max(D, I))
+        XQ, XK, XV, XP = xa.take(hd), xa.take(hd), xa.take(hd), xa.take(S)
+        self.scratch_top, self.xbuf_top = sp.top, xa.top
+        k_row = hd // 4 + 1
+        blk = self.blk
+
+        P = []
+        E = lambda op, **kw: P.append(isa.encode(op, **kw))  # noqa: E731
+        Vv = isa.VOPS
+
+        def vec(name, dst, a, n, b=0, s=0, t=0, r=0, nfp=0, ds=1, as_=1, bs=1, **kw):
+            E(isa.OP_VOP, vop=Vv[name], dst=dst, a=a, b=b, n=n, s=s, t=t, r=r, nfp=nfp,
+              ds=ds, **{"as": as_}, bs=bs, **kw)
+
+        def scal(name, s, t=0, r=0, **kw):
+            E(isa.OP_VOP, vop=Vv[name], s=s, t=t, r=r, n=1, **kw)
+
+        def rms_scale(src, n, inv_n=10, skip=0):
+            """s1 = rsqrt(mean(src^2) + eps)"""
+            vec("SUMSQ", 0, src, n, r=1, skip=skip)
+            scal("SMUL", 1, inv_n, r=1, skip=skip)
+            scal("SADD", 1, 11, r=1, skip=skip)
+            scal("SRSQRT", 1, r=1, skip=skip)
+
+        def quant(src, n, xdst, qscale=13, nfp=0, skip=0, **kw):
+            vec("ABSMAX", 0, src, n, r=2, nfp=nfp, skip=skip, **kw)
+            scal("SRECIP", 2, r=3, skip=skip)
+            scal("SMUL", 3, 12, r=3, skip=skip)
+            scal("SMUL", 2, qscale, r=4, skip=skip)
+            vec("QUANT8", xdst, src, n, s=3, nfp=nfp, skip=skip, **kw)
+
+        def ring_load(local, n, skip=0, **kw):
+            E(isa.OP_DMA, mode=isa.DMA_LOAD, base=RING, local=local, n=n, skip=skip, **kw)
+
+        def ring_mxu(rows, rwords, out, scale, rscale=7, fmt=isa.FMT_T2, hdr=0, xbase=X0 // 16, **kw):
+            E(isa.OP_MXU, base=RING, rows=rows, rwords=rwords, fmt=fmt, hdr=hdr, scale=scale,
+              rscale=rscale, xbase=xbase, out=out, **kw)
+
+        def loop(kind, count, body):
+            start = len(P)
+            E(kind, count=count, len=0)
+            body()
+            n = len(P) - start - 1
+            P[start] = isa.encode(kind, count=count, len=n)
+
+        for r, v in ((10, 1.0 / D), (11, 1e-5), (12, 127.0), (13, 1.0 / 127),
+                     (14, 1.0 / (127 * math.sqrt(hd))), (15, 1.0 / I)):
+            E(isa.OP_SETS, r=r, imm=f2u(v))
+        E(isa.OP_DMA, mode=isa.DMA_LOAD, base=self.const_base, local=ONE, n=1)
+        ring_load(X, D)                                               # embedding row (fp32)
+        E(isa.OP_DMA, mode=isa.DMA_LOAD, base=self.rope_base, pstride=2 * hd, local=RC, n=2 * hd)
+
+        def layer():
+            ring_load(CONST, 8)
+            ring_load(OUT, D)                                         # input_layernorm -> OUT (free)
+            rms_scale(X, D)
+            vec("MULS", XB, X, D, s=1)
+            vec("MUL", XB, XB, D, b=OUT)
+            quant(XB, D, X0)
+            scal("SADD", 4, 0, r=8)                                   # s8 = activation scale of h
+            E(isa.OP_SETH, hs_scr=hd, hs_xb=0, hs_sd=blk, kvshift=0, ls_sd=nh * blk)
+
+            def head():
+                kvb = self.kv_base
+                for i, dst in ((0, QH), (1, KH), (2, VH)):
+                    vec("SUM", 0, CONST + i, 1, r=7)
+                    ring_mxu(hd, D // 16, dst, scale=8)
+                for vb in (QH, KH):
+                    vec("MUL", T1, vb, hd, b=RC)
+                    vec("MUL", T2, RS, hd, b=vb, bswap=1)
+                    vec("ADD", vb, T1, hd, b=T2)
+                quant(KH, hd, XK)
+                E(isa.OP_DMA, mode=isa.DMA_XROW, base=kvb + self.k_off, pstride=k_row, base_kv=1, sreg=4,
+                  local=XK, n=hd)
+                quant(VH, hd, XV)
+                E(isa.OP_DMA, mode=isa.DMA_SCATTER, base=kvb + self.vt_off, base_kv=1, stride=S // 4,
+                  local=XV, n=hd)
+                E(isa.OP_DMA, mode=isa.DMA_SREG, base=kvb + self.vs_off, pstride=1, base_kv=1, sreg=4)
+                quant(QH, hd, XQ, qscale=14)
+                E(isa.OP_MXU, base=kvb + self.k_off, base_kv=1, rows=1, rfp=1, rwords=hd // 4,
+                  fmt=isa.FMT_I8, hdr=1, scale=4, xbase=XQ // 16, out=ATT)
+                vec("MAX", 0, ATT, 1, nfp=1, r=5)
+                vec("EXPS", ATT, ATT, 1, nfp=1, s=5)
+                vec("SUM", 0, ATT, 1, nfp=1, r=6)
+                scal("SRECIP", 6, r=6)
+                E(isa.OP_DMA, mode=isa.DMA_LOAD, base=kvb + self.vs_off, base_kv=1, local=VSB, n=1, nfp=1)
+                vec("MUL", ATT, ATT, 1, b=VSB, nfp=1)
+                vec("ABSMAX", 0, ATT, 1, nfp=1, r=2)
+                scal("SRECIP", 2, r=3)
+                scal("SMUL", 3, 12, r=3)
+                scal("SMUL", 2, 13, r=4)
+                scal("SMUL", 4, 6, r=4)
+                vec("QUANT8", XP, ATT, 1, nfp=1, s=3)
+                E(isa.OP_MXU, base=kvb + self.vt_off, base_kv=1, rows=hd, rwfp=1, rstride=S // 4,
+                  fmt=isa.FMT_I8, hdr=0, scale=4, xbase=XP // 16, out=OUT, head_h=1)
+            loop(isa.OP_LOOP, nh, head)
+            # inner_attn_ln on OUT (weight -> XB, free now), then o_proj into X
+            ring_load(XB, D)
+            rms_scale(OUT, D)
+            vec("MULS", OUT, OUT, D, s=1)
+            vec("MUL", OUT, OUT, D, b=XB)
+            quant(OUT, D, X0)
+            vec("SUM", 0, CONST + 3, 1, r=7)
+            ring_mxu(D, D // 16, X, scale=4, accum=1)
+            # post_attention_layernorm (weight -> OUT) -> h
+            ring_load(OUT, D)
+            rms_scale(X, D)
+            vec("MULS", XB, X, D, s=1)
+            vec("MUL", XB, XB, D, b=OUT)
+            quant(XB, D, X0)
+            scal("SADD", 4, 0, r=8)
+            # FFN pass 1: per chunk gate/up, silu*up, ffn_layernorm weight, stats, spill
+            E(isa.OP_SETH, hs_scr=1, hs_xb=C, hs_sd=C, kvshift=0, ls_sd=0)
+
+            def chunk1():
+                vec("SUM", 0, CONST + 4, 1, r=7)
+                ring_mxu(C, D // 16, H1, scale=8)
+                vec("SUM", 0, CONST + 5, 1, r=7)
+                ring_mxu(C, D // 16, H3, scale=8)
+                vec("SILUMUL", H1, H1, C, b=H3)
+                vec("SUMSQ", 0, H1, C, r=5)
+                ring_load(WC, C)
+                vec("MUL", H1, H1, C, b=WC)
+                vec("ABSMAX", 0, H1, C, r=6)
+                vec("MULS", AMARR, ONE, 1, s=6, dst_h=1)
+                vec("MULS", SSARR, ONE, 1, s=5, dst_h=1)
+                E(isa.OP_DMA, mode=isa.DMA_STORE, base=self.spill, base_kv=1, local=H1, n=C)
+            loop(isa.OP_LOOP, nch, chunk1)
+            vec("MAX", 0, AMARR, nch, r=6)
+            vec("SUM", 0, SSARR, nch, r=5)
+            scal("SMUL", 5, 15, r=5)
+            scal("SADD", 5, 11, r=5)
+            scal("SRSQRT", 5, r=5)                                    # r = rsqrt(mean g^2 + eps)
+            scal("SRECIP", 6, r=3)
+            scal("SMUL", 3, 12, r=3)                                  # 127 / max|w*g|
+            scal("SMUL", 6, 13, r=4)
+            scal("SMUL", 4, 5, r=4)                                   # dequant: max|w*g| * r / 127
+
+            def chunk2():
+                E(isa.OP_DMA, mode=isa.DMA_LOAD, base=self.spill, base_kv=1, local=H1, n=C)
+                vec("QUANT8", X0, H1, C, s=3, dst_h=1)
+            loop(isa.OP_LOOP, nch, chunk2)
+            vec("SUM", 0, CONST + 6, 1, r=7)
+            ring_mxu(D, I // 16, X, scale=4, accum=1)
+        loop(isa.OP_LOOPL, nl, layer)
+        # final norm + lm_head (only where a token is sampled)
+        ring_load(OUT, D, skip=1)
+        rms_scale(X, D, skip=1)
+        vec("MULS", XB, X, D, s=1, skip=1)
+        vec("MUL", XB, XB, D, b=OUT, skip=1)
+        quant(XB, D, X0, skip=1)
+        ring_mxu(V, self.cls_nw, 0, scale=4, rscale=0, fmt=self.cls_fmt, hdr=1, argmax=1, skip=1)
+        E(isa.OP_END)
+        assert len(P) <= 1024, len(P)
+        self.prog = P
+
+
+def machine(prog_obj, vpu):
+    from tllm_ref import Machine
+    from compile_llama import image_to_array
+    m = Machine(vpu)
+    top = max(b + len(w) for b, w in prog_obj.img.items())
+    arr = image_to_array(prog_obj.img, top)
+    m.sdram[:len(arr)] = arr
+    m.imem = prog_obj.prog
+    m.feed = prog_obj.words
+    return m

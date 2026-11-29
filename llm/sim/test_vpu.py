@@ -142,6 +142,10 @@ def directed_commands():
         for n in (0, 1):
             out.append(dict(op=op, dst=5000 + op, a=100, b=300, n=n, ds=1, as_=1, bs=1, bswap=0,
                             s=F(1.5), t=F(-0.25)))
+    for op in (V.SUM, V.SUMSQ, V.MAX, V.ABSMAX, V.QUANT8):           # maximum length (reads wrap)
+        out.append(dict(op=op, dst=8000, a=3, b=0, n=16383, ds=1, as_=1, bs=1, bswap=0, s=F(0.03), t=0))
+    for op in (V.ADD, V.SILUMUL, V.MULADD, V.EXPS):                     # long: A=B in one half, D other
+        out.append(dict(op=op, dst=4096, a=0, b=0, n=4096, ds=1, as_=1, bs=1, bswap=1, s=F(-0.5), t=0))
     for op in (V.ADD, V.MUL, V.MULADD, V.SILUMUL, V.EXPS, V.SUM, V.SUMSQ, V.MAX, V.QUANT8):
         for ds in (0, 1, 2):
             for as_ in (0, 1, 2):

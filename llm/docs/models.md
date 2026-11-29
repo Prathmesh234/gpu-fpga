@@ -174,7 +174,29 @@ differ. It is calibrated on 128 x 256 tokens from the first TinyStories *train*
 shard, disjoint from the evaluation slice, with 1% dampening, blocks of 128,
 and act-order for per-row scales.
 
+#### Summary: Δppl vs fp32 / top-1 agreement with fp32 (40,960 positions)
+
 __ACCURACY__
+
+#### Reading the tables
+
+* **int8 is free at every size**: all-int8 (`w8`) costs +0.2-0.4%, and int8 KV
+  plus integer attention add at most 0.1% more. Most of that small cost is the
+  per-token activation quantizer (`a8` alone: +0.1 / +0.3 / +0.4%); int8/row
+  weights add only about 0.05%.
+* **int4 sensitivity falls with model size**. RTN int4/row is
+  +23% / +37% / +16% / __W4R110__ for 260K / 15M / 42M / 110M, and groups help
+  monotonically (42M: g128 +10.7%, g64 +8.5%, g32 +6.7%). For stories260K, groups
+  of 64 or 128 are the same as per-row for the 64-wide matrices.
+* **The classifier/embedding table is the most fragile tensor.** int8 layers with
+  an int4/row classifier (`w8-c4`) cost +4.8% / +8.1% / +2.6% / __WC4110__;
+  int4/g32 for the classifier halves that (`w8-c4g32`).
+* **GPTQ is worth about a third of the int4 damage** (15M: int4/g64 layers +
+  int8 classifier goes from +15.5% to +10.3%). It changes only offline tooling,
+  not the hardware format.
+* **MSE-clipped scales are worse than plain absmax** for 15M and 42M (+43% and +36%
+  at int4/row). Do not use weight-space MSE clipping.
+* **Ternary post-training quantization is unusable** (ppl 986 / 26,159 / 3,750 / __T110PPL__).
 
 ## 4. Sizes: bytes per token and the 8 MiB question (`sizes.py`)
 

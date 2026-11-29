@@ -38,6 +38,11 @@ module mxu #(
     input  wire        argmax,
     input  wire        accum,
     input  wire [13:0] ncols,            // 0 = no column mask
+    input  wire        ring,             // read the matrix from the weight ring
+    input  wire [20:0] ring_pos,         // SDRAM address of the next ring word
+    input  wire [23:0] ring_avail,       // ring words written but not yet consumed
+    output reg         ring_adv,         // consumed ring_adv_len words (1-cycle pulse)
+    output reg  [8:0]  ring_adv_len,
     output reg         busy,
     output reg         done,
     output reg  [15:0] samp,
@@ -82,11 +87,15 @@ module mxu #(
     reg [23:0] rq_seg_left;              // words left in the current segment
     reg [15:0] rq_rows_left;             // segments (rows) left after this one (strided)
     reg        rq_strided;
+    reg        rq_ring;
     reg [15:0] rq_stride;
-    wire [8:0] page_room = 9'd256 - {1'b0, rq_addr[7:0]};
+    wire [20:0] rq_a = rq_ring ? ring_pos : rq_addr;
+    wire [8:0] page_room = 9'd256 - {1'b0, rq_a[7:0]};
     wire [8:0] burst = (rq_seg_left < page_room) ? rq_seg_left[8:0] : page_room;
+    wire       ring_ok = !rq_ring || (ring_avail >= {15'd0, burst});
 
     always @(posedge clk) begin
+        ring_adv <= 1'b0;
         if (rst) begin
             rq_active <= 1'b0; sd_valid <= 1'b0;
         end else begin
@@ -95,22 +104,27 @@ module mxu #(
                 rq_active    <= 1'b1;
                 rq_addr      <= base;
                 rq_rowbase   <= base;
-                rq_strided   <= (rstride != 0) && (rstride != {5'd0, rwords} + hdr) && (rows > 1);
+                rq_ring      <= ring;
+                rq_strided   <= !ring && (rstride != 0) && (rstride != {5'd0, rwords} + hdr) && (rows > 1);
                 rq_stride    <= rstride;
-                if ((rstride != 0) && (rstride != {5'd0, rwords} + hdr) && (rows > 1)) begin
+                if (!ring && (rstride != 0) && (rstride != {5'd0, rwords} + hdr) && (rows > 1)) begin
                     rq_seg_left  <= {13'd0, rwords} + hdr;
                     rq_rows_left <= rows - 1'b1;
                 end else begin
                     rq_seg_left  <= rows * ({1'b0, rwords} + hdr);
                     rq_rows_left <= 16'd0;
                 end
-            end else if (rq_active && !sd_valid && sd_ready) begin
+            end else if (rq_active && !sd_valid && !ring_adv) begin
                 if (rq_seg_left != 0) begin
-                    sd_valid    <= 1'b1;
-                    sd_addr     <= rq_addr;
-                    sd_len      <= burst;
-                    rq_addr     <= rq_addr + burst;
-                    rq_seg_left <= rq_seg_left - burst;
+                    if (ring_ok) begin
+                        sd_valid    <= 1'b1;
+                        sd_addr     <= rq_a;
+                        sd_len      <= burst;
+                        rq_addr     <= rq_addr + burst;
+                        rq_seg_left <= rq_seg_left - burst;
+                        ring_adv     <= rq_ring;
+                        ring_adv_len <= burst;
+                    end
                 end else if (rq_rows_left != 0) begin
                     rq_rowbase   <= rq_rowbase + rq_stride;
                     rq_addr      <= rq_rowbase + rq_stride;

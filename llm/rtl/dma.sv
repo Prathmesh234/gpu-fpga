@@ -26,11 +26,17 @@ module dma (
     input  wire [1:0]  fmt,
     input  wire [31:0] sval,
     input  wire [15:0] pos,
+    input  wire        ring,             // LOAD / DEQ read the weight ring instead of addr
+    input  wire [20:0] ring_pos,
+    input  wire [23:0] ring_avail,
+    output reg         ring_adv,
+    output reg  [8:0]  ring_adv_len,
     output reg         busy,
     output reg         done,
 
     output reg         sd_valid,
-    input  wire        sd_ready,
+    input  wire        sd_ready,         // command accepted (handshake)
+    input  wire        sd_idle,          // controller idle (no command in progress)
     output reg         sd_we,
     output reg  [20:0] sd_addr,
     output reg  [8:0]  sd_len,
@@ -60,6 +66,7 @@ module dma (
     reg [1:0]  f;
     reg [31:0] sv;
     reg [1:0]  lane;
+    reg        rg;         // this command reads the ring
     reg        hdr_pend;   // DEQ: header not yet read / XROW: header not yet written
 
     // local read address: scratch word for STORE, XBUF word for XROW/SCATTER
@@ -72,6 +79,7 @@ module dma (
                S_FIN = 4'd10, S_DRAIN = 4'd11;
     reg [3:0]  st;
     reg [8:0]  burst_left;
+    reg        wait1;      // the cycle right after our write was accepted
     reg [8:0]  inflight;
 
     // ---- DEQ expansion pipeline: itof -> fmul(scale) -> scratch ----
@@ -97,11 +105,17 @@ module dma (
     reg [31:0] wbuf;       // DEQ: current packed word
     wire [7:0]  b8 = wbuf[8*lane[1:0] +: 8];
 
+    // effective read address / burst for LOAD (ring or SDRAM)
+    wire [20:0] ra   = rg ? ring_pos : a;
+    wire [8:0]  room = 9'd256 - {1'b0, ra[7:0]};
+    wire [8:0]  lb   = (left < {5'd0, room}) ? left[8:0] : room;
     always @(posedge clk) begin
         done <= 1'b0;
         sp_we <= 1'b0;
         dq_v <= 1'b0;
-        if (sd_valid && sd_ready) sd_valid <= 1'b0;
+        ring_adv <= 1'b0;
+        wait1 <= 1'b0;
+        if (sd_valid && sd_ready) begin sd_valid <= 1'b0; wait1 <= 1'b1; end
         // DEQ results land in scratch
         if (dqv_d[LI+LM-1]) begin sp_we <= 1'b1; sp_waddr <= dqa_d[LI+LM-1]; sp_wdata <= dq_y; end
         if (rst) begin
@@ -110,6 +124,7 @@ module dma (
             S_IDLE: if (start) begin
                 busy <= 1'b1; m <= mode; a <= addr; loc <= local_; left <= n; cnt <= 0;
                 strd <= stride; f <= fmt; sv <= sval; rd_loc <= local_; hdr_pend <= 1'b1;
+                rg <= ring && (mode == LOAD || mode == DEQ);
                 case (mode)
                     LOAD:    st <= (n == 0) ? S_FIN : S_REQ;
                     STORE:   st <= (n == 0) ? S_FIN : S_RDLOC;
@@ -122,10 +137,10 @@ module dma (
                 endcase
             end
             // ---- LOAD: page-split read bursts straight into scratch ----
-            S_REQ: if (!sd_valid && sd_ready) begin
-                sd_valid <= 1'b1; sd_we <= 1'b0; sd_addr <= a; sd_wbe <= 4'hF;
-                sd_len <= ((left < (9'd256 - a[7:0])) ? left[8:0] : (9'd256 - a[7:0]));
-                burst_left <= ((left < (9'd256 - a[7:0])) ? left[8:0] : (9'd256 - a[7:0]));
+            S_REQ: if (!sd_valid && !ring_adv && (!rg || ring_avail >= {15'd0, lb})) begin
+                sd_valid <= 1'b1; sd_we <= 1'b0; sd_addr <= ra; sd_wbe <= 4'hF;
+                sd_len <= lb; burst_left <= lb;
+                ring_adv <= rg; ring_adv_len <= lb;
                 st <= S_WAITR;
             end
             S_WAITR: if (sd_rvalid) begin
@@ -142,12 +157,12 @@ module dma (
                 st <= S_WR;
             end
             // ---- single-word write ----
-            S_WR: if (!sd_valid && sd_ready) begin
+            S_WR: if (!sd_valid) begin
                 sd_valid <= 1'b1; sd_we <= 1'b1; sd_addr <= a; sd_len <= 9'd1;
                 sd_wbe <= (m == SCATTER) ? (4'b0001 << lane) : 4'hF;
                 st <= S_WAITW;
             end
-            S_WAITW: if (!sd_valid && sd_ready) begin     // write finished (controller idle again)
+            S_WAITW: if (!sd_valid && sd_idle && !wait1) begin   // write taken and finished
                 case (m)
                     STORE: begin
                         a <= a + 1'b1; rd_loc <= rd_loc + 1'b1; left <= left - 1'b1;
@@ -169,8 +184,9 @@ module dma (
                 endcase
             end
             // ---- DEQ: header word, then each packed word expanded lane by lane ----
-            S_DEQH: if (!sd_valid && sd_ready) begin
-                sd_valid <= 1'b1; sd_we <= 1'b0; sd_addr <= a; sd_len <= 9'd1; sd_wbe <= 4'hF;
+            S_DEQH: if (!sd_valid && !ring_adv && (!rg || ring_avail != 0)) begin
+                sd_valid <= 1'b1; sd_we <= 1'b0; sd_addr <= ra; sd_len <= 9'd1; sd_wbe <= 4'hF;
+                ring_adv <= rg; ring_adv_len <= 9'd1;
                 st <= S_DEQW;
             end
             S_DEQW: if (sd_rvalid) begin

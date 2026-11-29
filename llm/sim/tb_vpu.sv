@@ -53,10 +53,11 @@ module tb_vpu;
 
     // protocol checks
     integer errors = 0, rw_same = 0, dones = 0;
-    reg     busy_d = 1'b0;
+    reg     done_d = 1'b0;
     always @(posedge clk) if (!rst) begin
-        busy_d <= busy;
         if (done) dones = dones + 1;
+        done_d <= done;
+        if (done && done_d) begin errors = errors + 1; $display("ERR %0t: done longer than 1 cycle", $time); end
         if (done && busy) begin errors = errors + 1; $display("ERR %0t: done with busy", $time); end
         if (!busy && !done && (sp_we || sp_re || xb_we)) begin
             errors = errors + 1; $display("ERR %0t: memory traffic while idle", $time);
@@ -86,15 +87,15 @@ module tb_vpu;
         rst <= 1'b0;
         @(posedge clk);
         for (ci = 0; ci < ncmd; ci = ci + 1) begin
+            // 0..3 idle cycles (0 = start in the cycle right after done) with garbage inputs
             gap = {$random(seed)} % 4;
-            repeat (gap) begin                       // garbage on the command inputs while idle
-                @(posedge clk);
+            repeat (gap) begin
                 {op, dst, a, b} <= {$random(seed), $random(seed)};
                 {n, ds, as_, bs, bswap} <= $random(seed);
                 s <= $random(seed); t <= $random(seed);
+                @(posedge clk);
             end
             c = cmd[ci];
-            @(posedge clk);
             start <= 1'b1;
             op <= c[149:144]; dst <= c[140:128]; a <= c[124:112]; b <= c[108:96]; n <= c[93:80];
             ds <= c[77:76]; as_ <= c[73:72]; bs <= c[69:68]; bswap <= c[64]; s <= c[63:32]; t <= c[31:0];
@@ -108,14 +109,15 @@ module tb_vpu;
             while (!done && cyc < lim) begin
                 @(posedge clk);
                 cyc = cyc + 1;
+                // a spurious start while certainly busy must be ignored
+                start <= (cyc == 3 && c[93:80] >= 14'd16 && c[149:144] < 6'd32 && ({$random(seed)} % 2));
                 if (!busy && !done) begin errors = errors + 1; $display("ERR cmd %0d: busy low before done", ci); end
             end
+            start <= 1'b0;
             if (!done) begin errors = errors + 1; $display("ERR cmd %0d: timeout", ci); end
             rr[ci] = r;
             cc[ci] = cyc;
-            @(posedge clk);
-            if (done) begin errors = errors + 1; $display("ERR cmd %0d: done longer than 1 cycle", ci); end
-            // snapshot
+            // snapshot (the last write landed with the edge that raised done)
             $fwrite(fd, "%u%u", rr[ci], cc[ci]);
             for (i = 0; i < 8192; i = i + 1) $fwrite(fd, "%u", sp[i]);
             for (i = 0; i < 16384; i = i + 4) $fwrite(fd, "%u", {xb[i+3], xb[i+2], xb[i+1], xb[i]});

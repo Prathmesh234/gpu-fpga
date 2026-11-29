@@ -1,23 +1,31 @@
 `default_nettype none
 `timescale 1ns/1ps
 
-// Host command interface (see tllm_top.sv for the protocol). Owns the SDRAM
-// while the controller is idle.
+// Host command interface (protocol in tllm_top.sv). Commands are parsed at
+// any time, also while the controller runs (the weight stream 'T' arrives
+// during generation). SDRAM access goes through the top-level arbiter.
+//
+// FPGA -> host messages are 16-bit little endian:
+//   0x0000..0x7FFF  generated token id
+//   0x8000 | k      ring credit: the chip has consumed k*4096 ring words (k mod 2^14)
+//   0xFFFF          end of generation
+// Command replies ('e', 'q', checksums, stats, 'R' data) are raw bytes; the
+// host only issues those while nothing is running.
 module host_if (
     input  wire        clk,
     input  wire        rst,
     input  wire [7:0]  rxd,
     input  wire        rxv,
 
-    // TX byte stream (into a FIFO)
     output reg  [7:0]  tx_d,
     output reg         tx_v,
-    input  wire        tx_room,        // FIFO has space for >= 1 byte
+    input  wire        tx_room,
 
-    // controller
     input  wire        running,
     input  wire        tok_valid,
     input  wire [15:0] tok_out,
+    input  wire        credit_valid,
+    input  wire [15:0] credit_msg,
     output reg         run_start,
     output reg  [15:0] run_plen,
     output reg  [15:0] run_ngen,
@@ -30,6 +38,12 @@ module host_if (
     output reg  [9:0]  pr_waddr,
     output reg  [15:0] pr_wdata,
 
+    // ring configuration / fill level
+    output reg  [20:0] ring_base,
+    output reg  [4:0]  ring_lg,
+    output reg         ring_reset,
+    output reg  [31:0] ring_written,     // words written into the ring since 'Q'
+
     // SDRAM client
     output reg         sd_valid,
     input  wire        sd_ready,
@@ -40,63 +54,99 @@ module host_if (
     input  wire [31:0] sd_rdata,
     input  wire        sd_wreq,
     output wire [31:0] sd_wdata,
-    output wire        busy             // a W is still draining into SDRAM
+    output wire        busy
 );
     localparam H_CMD = 4'd0, H_ARGS = 4'd1, H_WDATA = 4'd2, H_IMEM = 4'd3, H_PROMPT = 4'd4,
-               H_RUN = 4'd5, H_SUM = 4'd6, H_RD = 4'd7, H_RDWAIT = 4'd8, H_WDRAIN = 4'd9;
+               H_SUM = 4'd6, H_RD = 4'd7, H_RDWAIT = 4'd8, H_WDRAIN = 4'd9, H_TDATA = 4'd10;
     reg [3:0]   hs;
     reg [7:0]   hcmd;
     reg [2:0]   hai, nargs;
     reg [47:0]  hargs;
     reg [127:0] acc;
     reg [3:0]   bi;
-    reg [23:0]  left;               // bytes/words/instructions/tokens still expected
+    reg [23:0]  left;
+    reg         tmode;                   // 'T': 0 raw words, 1 base-3 ternary
 
-    // ---- reply shift register (lowest byte first) ----
+    // ---- replies (raw bytes) ----
     reg [127:0] rep;
     reg [4:0]   rep_n;
-    reg         tok_hi_pend;
-    reg [7:0]   tok_hi;
+    // ---- 16-bit messages: tokens + credits ----
+    reg  [15:0] mq_d; reg mq_v; wire [15:0] mq_q; wire mq_qv; reg mq_pop;
+    fifo_fwft #(.W(16), .AW(4)) u_mq (.clk(clk), .rst(rst), .wdata(mq_d), .wvalid(mq_v), .wready(),
+        .rdata(mq_q), .rvalid(mq_qv), .rready(mq_pop), .count());
+    reg         msg_hi_pend;
+    reg  [7:0]  msg_hi;
+    reg         cr_pend;                 // a credit that collided with a token
+    reg  [15:0] cr_msg;
 
-    // ---- W: word FIFO -> SDRAM bursts ----
+    // ---- word FIFO -> SDRAM bursts (W and T) ----
     reg  [31:0] wf_d; reg wf_v; wire wf_r; wire wf_qv; wire [10:0] wf_cnt;
     fifo_fwft #(.W(32), .AW(9)) u_wf (.clk(clk), .rst(rst), .wdata(wf_d), .wvalid(wf_v), .wready(wf_r),
         .rdata(sd_wdata), .rvalid(wf_qv), .rready(sd_wreq), .count(wf_cnt));
     reg [20:0] w_addr;
-    reg [23:0] w_left;
-    wire [8:0] w_room  = 9'd256 - {1'b0, w_addr[7:0]};
+    reg [23:0] w_left;                   // words of the current W/T not yet issued
+    reg        w_ring;                   // current writes go to the ring
+    wire [20:0] ring_mask = (21'd1 << ring_lg) - 21'd1;
+    wire [20:0] w_a = w_ring ? (ring_base + (ring_written[20:0] & ring_mask)) : w_addr;
+    wire [8:0] w_room  = 9'd256 - {1'b0, w_a[7:0]};
     wire [8:0] w_burst = (w_left < {15'd0, w_room}) ? w_left[8:0] : w_room;
+    reg        w_issued;                 // a write burst is waiting for the arbiter
+    reg [8:0]  w_issued_len;
     assign busy = (w_left != 0) || sd_valid;
 
-    // ---- C / R: reads ----
+    // ---- ternary unpacker for 'T' mode 1 ----
+    reg  [7:0] tb_d; reg tb_v;
+    wire [31:0] tu_w; wire tu_v;
+    tern_unpack u_tu (.clk(clk), .rst(rst || ring_reset), .in_byte(tb_d), .in_valid(tb_v),
+        .out_word(tu_w), .out_valid(tu_v));
+
+    // ---- C / R reads ----
     reg [20:0] r_addr;
     reg [23:0] r_issue, r_get;
     reg [31:0] h_sum, h_xor;
     wire [8:0] r_room  = 9'd256 - {1'b0, r_addr[7:0]};
     wire [8:0] r_burst = (r_issue < {15'd0, r_room}) ? r_issue[8:0] : r_room;
-    reg [31:0] rd_word;
+    wire       reading = (hs == H_SUM) || (hs == H_RD) || (hs == H_RDWAIT);
 
     always @(posedge clk) begin
         tx_v <= 1'b0; wf_v <= 1'b0; im_we <= 1'b0; pr_we <= 1'b0; run_start <= 1'b0;
-        if (sd_valid && sd_ready) sd_valid <= 1'b0;
+        mq_v <= 1'b0; mq_pop <= 1'b0; tb_v <= 1'b0; ring_reset <= 1'b0;
         if (rst) begin
-            hs <= H_CMD; rep_n <= 0; tok_hi_pend <= 1'b0; sd_valid <= 1'b0; w_left <= 0;
+            hs <= H_CMD; rep_n <= 0; msg_hi_pend <= 1'b0; cr_pend <= 1'b0; sd_valid <= 1'b0;
+            w_left <= 0; w_issued <= 1'b0; ring_written <= 0; ring_base <= 21'd0; ring_lg <= 5'd8;
         end else begin
-            // ---------------- TX ----------------
-            if (tok_valid && !tok_hi_pend) begin
-                tx_d <= tok_out[7:0]; tx_v <= 1'b1; tok_hi <= tok_out[15:8]; tok_hi_pend <= 1'b1;
-            end else if (tok_hi_pend && tx_room) begin
-                tx_d <= tok_hi; tx_v <= 1'b1; tok_hi_pend <= 1'b0;
+            // ---------------- messages in ----------------
+            if (tok_valid) begin
+                mq_d <= tok_out; mq_v <= 1'b1;
+                if (credit_valid) begin cr_pend <= 1'b1; cr_msg <= credit_msg; end
+            end else if (credit_valid) begin mq_d <= credit_msg; mq_v <= 1'b1; end
+            else if (cr_pend) begin mq_d <= cr_msg; mq_v <= 1'b1; cr_pend <= 1'b0; end
+            // ---------------- TX: messages first, then replies ----------------
+            if (msg_hi_pend) begin
+                if (tx_room) begin tx_d <= msg_hi; tx_v <= 1'b1; msg_hi_pend <= 1'b0; end
+            end else if (mq_qv && !mq_pop && tx_room) begin
+                tx_d <= mq_q[7:0]; tx_v <= 1'b1; msg_hi <= mq_q[15:8]; msg_hi_pend <= 1'b1; mq_pop <= 1'b1;
             end else if (rep_n != 0 && tx_room) begin
                 tx_d <= rep[7:0]; tx_v <= 1'b1; rep <= rep >> 8; rep_n <= rep_n - 1'b1;
             end
-            // ---------------- SDRAM write bursts (W) ----------------
-            if (!running && w_left != 0 && !sd_valid && sd_ready && hs != H_SUM && hs != H_RD && hs != H_RDWAIT) begin
+            // ---------------- SDRAM: write bursts (W, T) and C/R reads ----------------
+            if (sd_valid && sd_ready) begin
+                sd_valid <= 1'b0;
+                if (w_issued) begin
+                    // counted only once the controller has taken the write, so a
+                    // ring reader never sees words that are not in SDRAM yet
+                    w_issued <= 1'b0;
+                    if (w_ring) ring_written <= ring_written + w_issued_len;
+                    else w_addr <= w_addr + w_issued_len;
+                end
+            end else if (!sd_valid && w_left != 0 && !reading) begin
                 if (wf_cnt >= {2'b0, w_burst}) begin
-                    sd_valid <= 1'b1; sd_we <= 1'b1; sd_addr <= w_addr; sd_len <= w_burst;
-                    w_addr <= w_addr + w_burst; w_left <= w_left - w_burst;
+                    sd_valid <= 1'b1; sd_we <= 1'b1; sd_addr <= w_a; sd_len <= w_burst;
+                    w_issued <= 1'b1; w_issued_len <= w_burst; w_left <= w_left - w_burst;
                 end
             end
+            // ternary words into the FIFO
+            if (tu_v) begin wf_d <= tu_w; wf_v <= 1'b1; end
             // ---------------- command FSM ----------------
             case (hs)
                 H_CMD: if (rxv) begin
@@ -105,8 +155,8 @@ module host_if (
                         "E": begin rep <= {120'd0, 8'h65}; rep_n <= 5'd1; end
                         "S": begin rep <= stats; rep_n <= 5'd16; end
                         "W", "C", "R": begin nargs <= 3'd6; hs <= H_ARGS; end
+                        "T", "Q", "G": begin nargs <= 3'd4; hs <= H_ARGS; end
                         "I": begin nargs <= 3'd2; hs <= H_ARGS; end
-                        "G": begin nargs <= 3'd4; hs <= H_ARGS; end
                         default: ;
                     endcase
                 end
@@ -114,12 +164,12 @@ module host_if (
                     hargs <= {rxd, hargs[47:8]};
                     hai <= hai + 1'b1;
                     if (hai == nargs - 1'b1) begin
-                        // hargs after this byte = {rxd, hargs[47:8]} shifted down by (6 - nargs) bytes
+                        // the full argument bytes are {rxd, hargs[47:8]}, oldest byte lowest,
+                        // occupying the top 8*nargs bits
                         case (hcmd)
                             "W": begin
-                                w_addr <= hargs[28:8];            // bytes 0..2 = hargs[31:8]
-                                w_left <= {rxd, hargs[47:32]};
-                                left   <= {rxd, hargs[47:32]};
+                                w_addr <= hargs[28:8]; w_ring <= 1'b0;
+                                w_left <= {rxd, hargs[47:32]}; left <= {rxd, hargs[47:32]};
                                 hs     <= ({rxd, hargs[47:32]} == 0) ? H_CMD : H_WDATA;
                             end
                             "C", "R": begin
@@ -128,6 +178,21 @@ module host_if (
                                 r_get   <= {rxd, hargs[47:32]};
                                 h_sum <= 0; h_xor <= 0;
                                 hs <= (hcmd == "C") ? H_WDRAIN : H_RD;
+                            end
+                            "T": begin
+                                // mode[1] n[3] (n = ring words; base-3 needs n % 5 == 0)
+                                tmode  <= hargs[24];
+                                w_ring <= 1'b1;
+                                w_left <= {rxd, hargs[47:32]};
+                                left   <= hargs[24] ? ({rxd, hargs[47:32]} / 24'd5) * 24'd16 : {rxd, hargs[47:32]};
+                                hs     <= ({rxd, hargs[47:32]} == 0) ? H_CMD : H_TDATA;
+                            end
+                            "Q": begin
+                                // base[3] (word address, 256-aligned) lg[1]: ring = 2^lg words
+                                ring_base <= hargs[44:24]; ring_lg <= rxd[4:0];
+                                ring_written <= 0; ring_reset <= 1'b1;
+                                rep <= {120'd0, 8'h71}; rep_n <= 5'd1;          // 'q'
+                                hs <= H_CMD;
                             end
                             "I": begin
                                 left <= {8'd0, rxd, hargs[47:40]}; im_waddr <= 10'h3FF;
@@ -152,6 +217,22 @@ module host_if (
                         if (left == 1) hs <= H_CMD;
                     end
                 end
+                // 'T' payload: raw words, or base-3 bytes through the unpacker
+                H_TDATA: if (rxv) begin
+                    if (tmode) begin
+                        tb_d <= rxd; tb_v <= 1'b1;
+                        left <= left - 1'b1;
+                        if (left == 1) hs <= H_CMD;
+                    end else begin
+                        acc <= {rxd, acc[127:8]};
+                        bi <= bi + 1'b1;
+                        if (bi[1:0] == 2'd3) begin
+                            wf_d <= {rxd, acc[127:104]}; wf_v <= 1'b1;
+                            left <= left - 1'b1;
+                            if (left == 1) hs <= H_CMD;
+                        end
+                    end
+                end
                 H_IMEM: if (rxv) begin
                     acc <= {rxd, acc[127:8]};
                     bi <= bi + 1'b1;
@@ -170,13 +251,11 @@ module host_if (
                         if (left == 1) hs <= H_WDRAIN;
                     end
                 end
-                // wait until pending W writes have landed before reading / running
-                H_WDRAIN: if (w_left == 0 && !sd_valid && sd_ready) begin
-                    if (hcmd == "G") begin run_start <= 1'b1; hs <= H_RUN; end
+                // pending W writes land before a checksum / a run starts
+                H_WDRAIN: if ((w_left == 0 || w_ring) && !sd_valid) begin
+                    if (hcmd == "G") begin run_start <= 1'b1; hs <= H_CMD; end
                     else hs <= H_SUM;
                 end
-                H_RUN: if (!run_start && !running) hs <= H_CMD;
-                // C: page-split read bursts, sum + xor
                 H_SUM: begin
                     if (sd_rvalid) begin
                         h_sum <= h_sum + sd_rdata; h_xor <= h_xor ^ sd_rdata;
@@ -185,15 +264,14 @@ module host_if (
                             rep <= {64'd0, h_xor ^ sd_rdata, h_sum + sd_rdata}; rep_n <= 5'd8; hs <= H_CMD;
                         end
                     end
-                    if (r_issue != 0 && !sd_valid && sd_ready) begin
+                    if (r_issue != 0 && !sd_valid) begin
                         sd_valid <= 1'b1; sd_we <= 1'b0; sd_addr <= r_addr; sd_len <= r_burst;
                         r_addr <= r_addr + r_burst; r_issue <= r_issue - r_burst;
                     end
                     if (r_get == 0) hs <= H_CMD;
                 end
-                // R: one word at a time, wait for the reply to drain
                 H_RD: if (r_get == 0) hs <= H_CMD;
-                    else if (rep_n == 0 && !sd_valid && sd_ready) begin
+                    else if (rep_n == 0 && !sd_valid) begin
                         sd_valid <= 1'b1; sd_we <= 1'b0; sd_addr <= r_addr; sd_len <= 9'd1;
                         r_addr <= r_addr + 1'b1; hs <= H_RDWAIT;
                     end
