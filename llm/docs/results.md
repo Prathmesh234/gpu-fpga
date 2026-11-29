@@ -33,6 +33,19 @@ decoding): tiny streamed model, 16 tokens with kmax 4 -
 
 all bit-exact on the board.
 
+BitNet-large on the board, kmax 4, drafts from prompt lookup (n-gram match
+in the text so far): "The capital of France is the capital of the country,
+the capital of the world" - 11 tokens in **9 weight passes instead of 12**
+(2 prefill passes; run 4 accepted " of", run 9 accepted " of the" and added
+" world"). ~206 s per pass when the Mac stayed awake (the wall time, 22820 s,
+includes hours of idle sleep - long runs now go under `caffeinate`).
+
+**Weight entropy** (3B, all 3.22 G ternary weights): 35-44% zeros; 1.576
+bit/weight per trit, 1.566 for the 5-trit groups the base-3 bytes hold,
+1.570 conditioned on the previous weight. Base-3 packing spends 1.600, so an
+entropy coder could save at most 2.1% of the wire bytes - not worth a
+hardware decoder.
+
 stories260K: "Once upon a time, there was a little girl named Lily. She loved to
 play outside in the park. One day, she saw a big, red ball."
 
