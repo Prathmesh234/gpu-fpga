@@ -8,6 +8,9 @@ Weights (offline, symmetric, no zero point)
     int8: qmax = 127, s = absmax / 127      (absmax over the scale's block)
     int4: qmax = 7,   s = absmax / 7        (range [-7, 7]; -8 is never used)
     ternary: qmax = 1, s = mean(|W|) of the block ("absmean", BitNet b1.58)
+    clip="mse": offline search s = a * absmax / qmax, a in {1.00, 0.98, ..., 0.50},
+                keeping the a with the least squared error per block (same format,
+                only a better scale; AWQ-style clipping without activations)
   Scale granularity: one scale per tensor, per output row, or per group of G
   consecutive input elements of a row (g(k) = k // G). Scales are rounded to
   fp16 (what would be stored on the board) before q is computed from them.
@@ -23,7 +26,9 @@ Matmul y = x @ W^T
   The integer part is computed exactly (float32 BLAS on blocks short enough
   that every partial sum is an integer below 2^24, i.e. exactly representable,
   accumulated in float64). For per-row / per-tensor scales there is a single
-  group, so y = s_x * s_w * acc with acc a plain int32 dot product.
+  group: y = (float32(acc) * s_w) * s_x in float32, acc a plain int32 dot
+  product. Group-wise: fp32 accumulation of float32(acc_g) * s_w[g] over the
+  groups in order, then * s_x.
 """
 from dataclasses import dataclass
 
@@ -43,17 +48,20 @@ class WeightQuant:
     kind:  "int8" | "int4" | "ternary"
     group: None = one scale per output row, 0 = one scale per tensor,
            G > 0 = one scale per G consecutive inputs within a row.
+    clip:  "absmax" (s = absmax/qmax) or "mse" (searched clipping; int8/int4 only)
     """
     kind: str
     group: int | None = None
+    clip: str = "absmax"
 
     def __post_init__(self):
         assert self.kind in QMAX, self.kind
+        assert self.clip in ("absmax", "mse") and not (self.clip == "mse" and self.kind == "ternary")
 
     @property
     def label(self):
         g = {None: "row", 0: "tensor"}.get(self.group, f"g{self.group}")
-        return f"{self.kind}/{g}"
+        return f"{self.kind}/{g}" + ("/mse" if self.clip == "mse" else "")
 
 
 @dataclass
@@ -114,6 +122,8 @@ def quantize_weight(w, wq: WeightQuant, scale_dtype=np.float16) -> QTensor:
         if wq.group not in (None, 0):
             count[-1] = n_in - (a.shape[1] - 1) * group      # real elements in last group
         stat = a.sum(axis=-1) / count
+    elif wq.clip == "mse":                                   # searched clipping
+        stat = _mse_scale(blocks, a.max(axis=-1), QMAX[wq.kind], scale_dtype)
     else:                                                    # absmax / qmax
         stat = a.max(axis=-1) / QMAX[wq.kind]
     scale = np.maximum(stat, EPS).astype(scale_dtype).astype(np.float32)
@@ -121,6 +131,20 @@ def quantize_weight(w, wq: WeightQuant, scale_dtype=np.float16) -> QTensor:
     s = qt.scale_per_input()                                 # (out or 1, in)
     qt.q = np.clip(np.rint(w / s), -qt.qmax, qt.qmax).astype(np.float32)
     return qt
+
+
+def _mse_scale(blocks, absmax, qmax, scale_dtype):
+    """Per-block scale a*absmax/qmax minimizing sum((w - q*s)^2), a in [0.5, 1]."""
+    best_err = np.full(absmax.shape, np.inf)
+    best = absmax / qmax
+    for a in np.arange(1.0, 0.499, -0.02):
+        s = np.maximum(a * absmax / qmax, EPS).astype(scale_dtype).astype(np.float32)
+        q = np.clip(np.rint(blocks / s[..., None]), -qmax, qmax)
+        err = np.sum((blocks - q * s[..., None]) ** 2, axis=-1, dtype=np.float64)
+        better = err < best_err
+        best_err = np.where(better, err, best_err)
+        best = np.where(better, s, best)
+    return best
 
 
 def quantize_act(x, qmax=ACT_QMAX):
@@ -146,12 +170,13 @@ def int_matmul(a, b, amax, bmax):
     """Exact a @ b.T for integer-valued float32 a (T, K), b (N, K) with |a|<=amax, |b|<=bmax.
 
     Splits K so each float32 BLAS partial sum stays below 2^24 (exact), and
-    accumulates the chunks in float64. Returns float64 (T, N) of exact integers.
+    accumulates the chunks in float64. Returns the exact integers (T, N):
+    float32 when a single chunk suffices, else float64.
     """
     k = a.shape[-1]
     chunk = max(1, (_F32_EXACT - 1) // (amax * bmax))
     if k <= chunk:
-        return (a @ b.T).astype(np.float64)
+        return a @ b.T
     acc = np.zeros((a.shape[0], b.shape[0]), dtype=np.float64)
     for k0 in range(0, k, chunk):
         acc += a[:, k0:k0 + chunk] @ b[:, k0:k0 + chunk].T
@@ -175,7 +200,9 @@ def qlinear(x, w, act_bits=8):
     n_groups = w.scale.shape[1]
     if n_groups == 1:
         acc = int_matmul(xq, w.q, ACT_QMAX, w.qmax)              # (T, N) exact
-        y = (acc * w.scale[:, 0].astype(np.float64)) * sx.astype(np.float64)
+        y = acc.astype(np.float32, copy=False)
+        y *= w.scale[:, 0]                                        # per-row / tensor scale
+        y *= sx                                                   # per-token scale
     else:
         g = w.group
         assert g * ACT_QMAX * w.qmax < _F32_EXACT, "group partial sums must be fp32-exact"
@@ -185,8 +212,8 @@ def qlinear(x, w, act_bits=8):
             part = xq[:, sl] @ w.q[:, sl].T                       # exact int partial sums
             part *= w.scale[:, j]                                 # times fp16 group scale
             y += part                                             # fp32 accumulate
-        y = y.astype(np.float64) * sx.astype(np.float64)
-    return y.astype(np.float32).reshape(*lead, -1)
+        y *= sx
+    return y.reshape(*lead, -1)
 
 
 def linear(x, w, act_bits=None):

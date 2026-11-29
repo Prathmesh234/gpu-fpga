@@ -1,0 +1,196 @@
+`default_nettype none
+`timescale 1ns/1ps
+`include "isa_fields.svh"
+
+// ============================================================================
+// TLLM controller: executes the 128-bit program in IMEM once per token.
+// Units run one at a time; the controller resolves POS/TOK-relative fields,
+// starts the unit, waits for `done`, writes back scalar results.
+// At END: next TOK = prompt[POS+1] while still inside the prompt, else the
+// MXU's argmax (SAMP), which is also emitted to the host. Stops after NGEN
+// emitted tokens and emits 0xFFFF.
+// ============================================================================
+module ctrl #(
+    parameter integer IMEM_AW = 10,
+    parameter integer PR_AW   = 10
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        run_start,
+    input  wire [15:0] run_plen,
+    input  wire [15:0] run_ngen,
+    output reg         running,
+
+    output reg  [PR_AW-1:0]   pr_raddr,
+    input  wire [15:0]        pr_rdata,
+    output reg  [IMEM_AW-1:0] im_raddr,
+    input  wire [127:0]       im_rdata,
+
+    output reg         tok_valid,
+    output reg  [15:0] tok_out,
+
+    // VPU
+    output reg         v_start,
+    output reg  [5:0]  v_op,
+    output reg  [12:0] v_dst, v_a, v_b,
+    output reg  [13:0] v_n,
+    output reg  [1:0]  v_ds, v_as, v_bs,
+    output reg         v_bswap,
+    output reg  [31:0] v_s, v_t,
+    input  wire        v_done,
+    input  wire [31:0] v_r,
+    // MXU
+    output reg         m_start,
+    output reg  [20:0] m_base,
+    output reg  [15:0] m_rows,
+    output reg  [9:0]  m_rwords,
+    output reg  [15:0] m_rstride,
+    output reg  [1:0]  m_fmt,
+    output reg         m_hdr,
+    output reg  [31:0] m_xscale, m_rscale,
+    output reg  [9:0]  m_xbase,
+    output reg  [12:0] m_out,
+    output reg         m_argmax, m_accum,
+    output reg  [13:0] m_ncols,
+    input  wire        m_done,
+    input  wire [15:0] m_samp,
+    // DMA
+    output reg         d_start,
+    output reg  [3:0]  d_mode,
+    output reg  [20:0] d_addr,
+    output reg  [13:0] d_local,
+    output reg  [13:0] d_n,
+    output reg  [15:0] d_stride,
+    output reg  [1:0]  d_fmt,
+    output reg  [31:0] d_sval,
+    output wire [15:0] d_pos,
+    input  wire        d_done,
+
+    output reg  [1:0]  unit,            // 0 none, 1 VPU, 2 MXU, 3 DMA
+    output reg  [31:0] cyc_total, cyc_vpu, cyc_mxu, cyc_dma,
+    output reg  [15:0] pos
+);
+    localparam OP_NOP = 8'h00, OP_VOP = 8'h01, OP_MXU = 8'h02, OP_DMA = 8'h03,
+               OP_SETS = 8'h04, OP_END = 8'h05;
+
+    reg [31:0] sreg [0:15];
+    reg [15:0] tok, plen, ngen, emitted, samp;
+    reg [IMEM_AW-1:0] pc;
+    reg [127:0] ins;
+    assign d_pos = pos;
+
+    wire [7:0] op   = ins[`C_OP];
+    wire       skip = ins[`C_SKIP] && ((pos + 16'd1) < plen);
+
+    // position/token-relative address products (registered in S_ADDR)
+    reg [31:0] pprod, tprod;
+
+    localparam S_IDLE = 4'd0, S_TOK0 = 4'd1, S_TOK0B = 4'd2, S_FETCH = 4'd3, S_FETCH2 = 4'd4,
+               S_ADDR = 4'd5, S_ISSUE = 4'd6, S_WAIT = 4'd7, S_END = 4'd8, S_ENDTOK = 4'd9,
+               S_ENDTOK2 = 4'd10, S_STOP = 4'd11;
+    reg [3:0] st;
+    integer i;
+
+    always @(posedge clk) begin
+        v_start <= 1'b0; m_start <= 1'b0; d_start <= 1'b0; tok_valid <= 1'b0;
+        if (rst) begin
+            st <= S_IDLE; running <= 1'b0; unit <= 2'd0;
+            for (i = 0; i < 16; i = i + 1) sreg[i] <= 32'd0;
+            cyc_total <= 0; cyc_vpu <= 0; cyc_mxu <= 0; cyc_dma <= 0; pos <= 0;
+        end else begin
+            if (running) begin
+                cyc_total <= cyc_total + 1'b1;
+                if (unit == 2'd1) cyc_vpu <= cyc_vpu + 1'b1;
+                if (unit == 2'd2) cyc_mxu <= cyc_mxu + 1'b1;
+                if (unit == 2'd3) cyc_dma <= cyc_dma + 1'b1;
+            end
+            case (st)
+                S_IDLE: if (run_start) begin
+                    running <= 1'b1; pos <= 0; plen <= run_plen; ngen <= run_ngen; emitted <= 0;
+                    cyc_total <= 0; cyc_vpu <= 0; cyc_mxu <= 0; cyc_dma <= 0;
+                    pr_raddr <= 0; st <= S_TOK0;
+                end
+                S_TOK0:  st <= S_TOK0B;
+                S_TOK0B: begin tok <= pr_rdata; pc <= 0; st <= S_FETCH; end
+
+                S_FETCH:  begin im_raddr <= pc; st <= S_FETCH2; end
+                S_FETCH2: st <= S_ADDR;                 // IMEM data valid next cycle
+                S_ADDR: begin
+                    ins <= im_rdata;
+                    st  <= S_ISSUE;
+                end
+                S_ISSUE: begin
+                    // address products are computed here from `ins` (registered next cycle)
+                    if (skip || op == OP_NOP) begin
+                        pc <= pc + 1'b1; st <= S_FETCH;
+                    end else case (op)
+                        OP_SETS: begin
+                            if (ins[`S_R] != 0) sreg[ins[`S_R]] <= ins[`S_IMM];
+                            pc <= pc + 1'b1; st <= S_FETCH;
+                        end
+                        OP_END: st <= S_END;
+                        OP_VOP: begin
+                            v_start <= 1'b1; unit <= 2'd1;
+                            v_op  <= ins[`V_VOP];
+                            v_dst <= ins[`V_DST]; v_a <= ins[`V_A]; v_b <= ins[`V_B];
+                            v_n   <= ins[`V_NFP] ? (pos[13:0] + ins[`V_N]) : ins[`V_N];
+                            v_ds  <= ins[`V_DS]; v_as <= ins[`V_AS]; v_bs <= ins[`V_BS];
+                            v_bswap <= ins[`V_BSWAP];
+                            v_s <= sreg[ins[`V_S]]; v_t <= sreg[ins[`V_T]];
+                            st <= S_WAIT;
+                        end
+                        OP_MXU: begin
+                            m_start  <= 1'b1; unit <= 2'd2;
+                            m_base   <= ins[`M_BASE] + pos * ins[`M_PSTRIDE];
+                            m_rows   <= ins[`M_RFP] ? (pos + ins[`M_ROWS]) : ins[`M_ROWS];
+                            m_rwords <= ins[`M_RWFP] ? ((pos + 16'd4) >> 2) : ins[`M_RWORDS];
+                            m_ncols  <= ins[`M_RWFP] ? (pos[13:0] + 14'd1) : 14'd0;
+                            m_rstride <= ins[`M_RSTRIDE];
+                            m_fmt <= ins[`M_FMT]; m_hdr <= ins[`M_HDR];
+                            m_xscale <= sreg[ins[`M_SCALE]];
+                            m_rscale <= (ins[`M_RSCALE] == 0) ? 32'h3F800000 : sreg[ins[`M_RSCALE]];
+                            m_xbase <= ins[`M_XBASE]; m_out <= ins[`M_OUT];
+                            m_argmax <= ins[`M_ARGMAX]; m_accum <= ins[`M_ACCUM];
+                            st <= S_WAIT;
+                        end
+                        OP_DMA: begin
+                            d_start <= 1'b1; unit <= 2'd3;
+                            d_mode  <= ins[`D_MODE];
+                            d_addr  <= ins[`D_BASE] + pos * ins[`D_PSTRIDE] + tok * ins[`D_TSTRIDE];
+                            d_local <= ins[`D_LOCAL];
+                            d_n     <= ins[`D_NFP] ? (pos[13:0] + ins[`D_N]) : ins[`D_N];
+                            d_stride <= ins[`D_STRIDE]; d_fmt <= ins[`D_FMT];
+                            d_sval  <= sreg[ins[`D_SREG]];
+                            st <= S_WAIT;
+                        end
+                        default: begin pc <= pc + 1'b1; st <= S_FETCH; end
+                    endcase
+                end
+                S_WAIT: begin
+                    if ((unit == 2'd1 && v_done) || (unit == 2'd2 && m_done) || (unit == 2'd3 && d_done)) begin
+                        if (unit == 2'd1 && ins[`V_R] != 0) sreg[ins[`V_R]] <= v_r;
+                        if (unit == 2'd2 && ins[`M_ARGMAX]) samp <= m_samp;
+                        unit <= 2'd0; pc <= pc + 1'b1; st <= S_FETCH;
+                    end
+                end
+                S_END: begin
+                    if ((pos + 16'd1) < plen) begin
+                        pr_raddr <= pos[PR_AW-1:0] + 1'b1; st <= S_ENDTOK;
+                    end else begin
+                        tok <= samp; tok_valid <= 1'b1; tok_out <= samp;
+                        emitted <= emitted + 1'b1;
+                        if (emitted + 16'd1 >= ngen) st <= S_STOP;
+                        else begin pos <= pos + 1'b1; pc <= 0; st <= S_FETCH; end
+                    end
+                end
+                S_ENDTOK:  st <= S_ENDTOK2;
+                S_ENDTOK2: begin tok <= pr_rdata; pos <= pos + 1'b1; pc <= 0; st <= S_FETCH; end
+                S_STOP: begin
+                    tok_valid <= 1'b1; tok_out <= 16'hFFFF; running <= 1'b0; st <= S_IDLE;
+                end
+                default: st <= S_IDLE;
+            endcase
+        end
+    end
+endmodule

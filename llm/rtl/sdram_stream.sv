@@ -25,7 +25,7 @@
 //
 // Interface:
 //   cmd_valid/cmd_ready, cmd_we, cmd_addr (word), cmd_len (1..256, no row
-//   crossing: col + len <= 256)
+//   crossing: col + len <= 256), cmd_wbe (byte enables for every write beat)
 //   reads : rd_valid/rd_data, one word per cycle, NO back-pressure
 //   writes: wr_req is high in each cycle the controller consumes wr_data
 //           (the source must hold `len` words ready before issuing: FWFT)
@@ -51,6 +51,7 @@ module sdram_stream #(
     input  wire        cmd_we,
     input  wire [20:0] cmd_addr,
     input  wire [8:0]  cmd_len,
+    input  wire [3:0]  cmd_wbe,          // write byte enables, applied to every beat
 
     output reg         rd_valid,
     output reg  [31:0] rd_data,
@@ -99,6 +100,7 @@ module sdram_stream #(
     reg        r_we;
     reg [20:0] r_addr;
     reg [8:0]  r_len;
+    reg [3:0]  r_wbe;
     reg [8:0]  wcnt;
     reg [3:0]  cap_wait;
     reg [8:0]  cap_left;
@@ -153,7 +155,7 @@ module sdram_stream #(
                     if (ref_due) begin
                         cmd <= C_REF; ref_due <= 1'b0; t <= T_RFC; st <= S_REF;
                     end else if (cmd_valid) begin
-                        r_we <= cmd_we; r_addr <= cmd_addr; r_len <= cmd_len;
+                        r_we <= cmd_we; r_addr <= cmd_addr; r_len <= cmd_len; r_wbe <= cmd_wbe;
                         cmd <= C_ACT; sdram_ba <= cmd_addr[9:8]; sdram_a <= cmd_addr[20:10];
                         t <= T_RCD - 1; st <= S_ACT;
                     end
@@ -165,7 +167,7 @@ module sdram_stream #(
                     sdram_ba <= r_addr[9:8];
                     sdram_a  <= {3'b000, r_addr[7:0]};      // A10=0: no auto-precharge
                     if (r_we) begin
-                        cmd <= C_WR; dq_out <= wr_data; dq_oe <= 1'b1; sdram_dqm <= 4'h0;
+                        cmd <= C_WR; dq_out <= wr_data; dq_oe <= 1'b1; sdram_dqm <= ~r_wbe;
                         wcnt <= 9'd1; st <= S_WR;
                     end else begin
                         cmd <= C_RD; sdram_dqm <= 4'h0;
