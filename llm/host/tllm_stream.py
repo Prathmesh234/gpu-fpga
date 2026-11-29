@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Host runtime for streamed models (BitNet b1.58): the weights live in this
-Mac's RAM and stream over the 8 Mbaud link into the FPGA's SDRAM ring every
+Mac's RAM and stream over the 12.9 Mbaud link into the FPGA's SDRAM ring every
 token; the FPGA computes everything else.
 
     llm/.venv/bin/python llm/host/tllm_stream.py large "The capital of France is" 8 [--seq 64]
@@ -93,6 +93,14 @@ def lookup_drafts(seq, k, nmax=4):
     return []
 
 
+def _link_bps():
+    from ftdi_usb import LINK_BAUD, line_rate
+    return line_rate(LINK_BAUD) or LINK_BAUD
+
+
+link_bps = _link_bps()
+
+
 class DraftModel:
     """A small model on the host proposing drafts (it only guesses: the
     FPGA's model decides every token). Kept in sync with the accepted text;
@@ -124,8 +132,8 @@ class DraftModel:
 
 class Board:
     def __init__(self):
-        from ftdi_usb import UsbPort
-        self.p = UsbPort(8_000_000)
+        from ftdi_usb import UsbPort, LINK_BAUD
+        self.p = UsbPort(LINK_BAUD)
         self.p.write(b"E")
         if self.p.read_exact(1, 1.0) != b"e":
             raise RuntimeError("board not responding; is the TLLM bitstream loaded?")
@@ -181,7 +189,7 @@ def main():
     plan = StreamPlan(prog)
     print(f"layout: ring {prog.ring_size} words @ {prog.ring_base}, kv @ {prog.kv_base}, slots {prog.slots} x{kmax}, "
           f"scratch {prog.scratch_top}, xbuf {prog.xbuf_top}; wire bytes/token: "
-          f"{(plan.body_bytes + plan.tail_bytes) / 1e6:.1f} MB -> {(plan.body_bytes + plan.tail_bytes) / 784e3:.0f} s at 784 KB/s")
+          f"{(plan.body_bytes + plan.tail_bytes) / 1e6:.1f} MB -> {(plan.body_bytes + plan.tail_bytes) / (link_bps / 10):.0f} s at {link_bps / 10e3:.0f} KB/s")
     if "--dry" in a:
         return
     b = Board()

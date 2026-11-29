@@ -5,7 +5,7 @@
         [--fmt i4] [--cls i4] [--seq N] [--noload] [--check]
 
 Compiles the model (ref/compile_llama.py), uploads the SDRAM image over the
-8 Mbaud link in checksummed chunks, loads the program, runs generation on the
+12.9 Mbaud link in checksummed chunks, loads the program, runs generation on the
 FPGA and prints tokens as they arrive, with timing. --check also runs the
 system reference and compares token streams.
 """
@@ -20,7 +20,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
 sys.path.insert(0, os.path.join(here, "..", "ref"))
 sys.path.insert(0, os.path.join(here, "..", "models"))
-from ftdi_usb import UsbPort  # noqa: E402
+from ftdi_usb import UsbPort, LINK_BAUD  # noqa: E402
 import isa  # noqa: E402
 from compile_llama import load_llama2c, compile_model, image_to_array  # noqa: E402
 
@@ -28,8 +28,8 @@ CHUNK = 1 << 15          # words per W command (128 KB)
 
 
 class Board:
-    def __init__(self, baud=8_000_000):
-        self.p = UsbPort(baud)
+    def __init__(self, baud=None):
+        self.p = UsbPort(baud or LINK_BAUD)
         self.p.write(b"E")
         r = self.p.read_exact(1, 1.0)
         if r != b"e":

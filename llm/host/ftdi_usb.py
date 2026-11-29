@@ -39,6 +39,33 @@ def _clkbits(baud, clk, clk_div):
     return (best >> 3) | (frac_code[best & 7] << 14), bb
 
 
+# What the BL616 really puts on the wire, measured with rtl/baudmeter_top.sv
+# (host/baudmeter.py): line rate -> (wValue, wIndex) of SET_BAUDRATE. The
+# bridge is firmware: the FTDI-invalid divisor 1 + 1/8 gives exactly 10 Mbaud,
+# and "12M" is really 12.90M ("8M" 7.84M) - so the FPGA must be built for the
+# measured rate, not the requested one.
+LINE_RATES = {
+    12_904_800: (0x0000, 0x0202),    # requested 12M
+    10_001_200: (0xC001, 0x0202),    # divisor 1 + 1/8
+    7_844_100:  (0x0001, 0x0202),    # requested 8M
+    6_667_500:  (0x8001, 0x0302),    # divisor 1 + 6/8
+    4_000_500:  (0x0003, 0x0202),    # requested 4M
+}
+
+
+# The link the TLLM chip is built for (rtl/tllm_top.sv BAUD): 1.29 MB/s,
+# lossless over 300 MB. TLLM_BAUD=8000000 talks to bitstreams built before.
+LINK_BAUD = int(os.environ.get("TLLM_BAUD", 12_904_800))
+
+
+def line_rate(baud):
+    """The measured line rate nearest to `baud` (within 1%), else None."""
+    for r in LINE_RATES:
+        if abs(r - baud) <= baud // 100:
+            return r
+    return None
+
+
 def encode_baud(baud, h_type=True):
     if h_type and baud * 10 > H_CLK // 0x3FFF:
         enc, actual = _clkbits(baud, H_CLK, 10)
@@ -62,7 +89,11 @@ class UsbPort:
         c(0x40, 4, 8, PORT_IDX)                       # 8N1
         c(0x40, 2, 0, PORT_IDX)                       # no flow control
         c(0x40, 9, latency_ms, PORT_IDX)              # latency timer
-        v, i, actual = encode_baud(baud, h_type)
+        r = line_rate(baud)
+        if r is not None:                             # a measured bridge rate
+            (v, i), actual = LINE_RATES[r], r
+        else:
+            v, i, actual = encode_baud(baud, h_type)
         c(0x40, 3, v, i)                              # baud
         self.baud = baud
         self.actual_baud = actual

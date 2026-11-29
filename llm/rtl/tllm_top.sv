@@ -19,7 +19,7 @@
 // ============================================================================
 module tllm_top #(
     parameter integer PLL_MHZ = 72,
-    parameter integer BAUD    = 8_000_000,
+    parameter integer BAUD    = 12_904_800,   // the BL616's real rate when asked for 12M (host/baudmeter.py)
     parameter integer RD_LAT  = 3,
     parameter integer CAP_NEG = 0,
     parameter integer TX_GAP  = 1000
