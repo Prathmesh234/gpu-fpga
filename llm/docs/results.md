@@ -1,0 +1,33 @@
+# Results on the board (Tang Nano 20K)
+
+All runs: the whole forward pass on the FPGA (weights, matvecs, norms,
+attention, softmax, sampling); the host sends the prompt and, for streamed
+models, the weights. "bit-exact" = every generated token equals the
+instruction-level reference (`ref/tllm_ref.py` with the bit-exact VPU model).
+
+| model | params | weights | clock | result | speed |
+|-------|--------|---------|-------|--------|-------|
+| stories260K | 0.26M | int8, resident in SDRAM | 54 MHz | 40/40 tokens bit-exact | 406 tok/s |
+| stories15M  | 15M   | int4, resident (7.9 MB, 128 ctx) | 54 MHz | 100/100 tokens bit-exact | 24.2 tok/s |
+| tiny BitNet-shaped (test) | — | ternary, streamed | 54 MHz | 10/10 tokens bit-exact | link-bound |
+| BitNet b1.58 large | 0.7B | ternary, streamed from host RAM (base-3, 137 MB + 25 MB lm_head per token) | 54 MHz | "The capital of France is the capital of": generated tokens = bit-exact reference | 174 s per prompt position, 206 s per generated token (link-bound: 784 KB/s) |
+
+stories260K: "Once upon a time, there was a little girl named Lily. She loved to
+play outside in the park. One day, she saw a big, red ball."
+
+stories15M: "Once upon a time, there was a little girl named Lily. She loved to
+play with her toys and sing songs. One day, she heard her mommy and daddy
+talking about a fun day they were going to have a marriage. Lily didn't know
+what a marriage was, but she knew it sounded fun. ..."
+
+## Bring-up notes
+
+- SDRAM read capture depends on the clock: 72 MHz rising edge at CL+1
+  (RD_LAT 3); 54 MHz falling edge (RD_LAT 3, CAP_NEG 1). Rising edge at 54
+  MHz with RD_LAT 2 or 3 fails (the valid window falls between the edges).
+- nextpnr prints two "Max frequency" lines; the second (post-route) is the
+  real one. The 54 MHz build closes at 105 MHz, the 72 MHz build at 117 MHz
+  (DSP paths are not timed by nextpnr).
+- A 72 MHz bitstream gave wrong text: it was synthesized from a ctrl.sv
+  that used a signal before declaring it - iverilog rejects that, yosys
+  silently accepted it. Rebuilt after the fix.

@@ -71,10 +71,14 @@ class StreamPlan:
         print(f"stream encoded in {time.time() - t0:.0f}s: {self.body_bytes / 1e6:.1f} MB/token body + "
               f"{self.tail_bytes / 1e6:.1f} MB lm_head ({len(prog.prog)} instructions)")
 
-    def segments(self, pos, tok, plen):
-        yield Packed(self.prog.embed[tok].view(np.uint32), "raw")
+    def segments(self, pos, toks, plen):
+        """One run's stream: an embedding row per batch position, the layers,
+        and the lm_head when the batch reaches the end of the prompt."""
+        toks = [toks] if np.isscalar(toks) else list(toks)
+        for t in toks:
+            yield Packed(self.prog.embed[t].view(np.uint32), "raw")
         yield from self.body
-        if pos + 1 >= plen:
+        if pos + len(toks) >= plen:
             yield from self.tail
 
 
@@ -119,11 +123,12 @@ def main():
     prompt = a[1] if len(a) > 1 else "The capital of France is"
     ngen = int(a[2]) if len(a) > 2 and not a[2].startswith("--") else 8
     seq = int(a[a.index("--seq") + 1]) if "--seq" in a else 64
+    kmax = int(a[a.index("--kmax") + 1]) if "--kmax" in a else 1
     import bitnet
     model = bitnet.Bitnet(which)
     sp = bitnet.sp_tokenizer()
     ptoks = [bitnet.BOS] + sp.encode(prompt)
-    prog = BitnetProgram(model, max_seq=seq)
+    prog = BitnetProgram(model, max_seq=seq, kmax=kmax)
     plan = StreamPlan(prog)
     b = Board()
     # resident image: constants, RoPE (KV is written by the chip)
@@ -145,18 +150,19 @@ def main():
     seq_toks = list(ptoks)
     sys.stdout.write(sp.decode(ptoks[1:]))
     sys.stdout.flush()
-    for pos in range(len(ptoks) + ngen - 1):
-        if pos >= len(ptoks):
+    pos, plen = 0, len(ptoks)
+    while pos < plen + ngen - 1:
+        batch = min(kmax, plen - pos) if pos < plen else 1      # same rule as the chip
+        if pos >= plen:
             # the token for this position is the one the chip just sampled
             with b.lock:
-                while len(b.tokens) < pos - len(ptoks) + 1:
+                while len(b.tokens) < pos - plen + 1:
                     b.lock.wait()
-                tok = b.tokens[pos - len(ptoks)]
+                tok = b.tokens[pos - plen]
             seq_toks.append(tok)
             sys.stdout.write(sp.decode(seq_toks[1:])[len(sp.decode(seq_toks[1:-1])):])
             sys.stdout.flush()
-        tok = seq_toks[pos]
-        for seg in plan.segments(pos, tok, len(ptoks)):
+        for seg in plan.segments(pos, seq_toks[pos:pos + batch], plen):
             for n, cmd in seg.cmds:
                 with b.lock:
                     while sent + n > b.credit + prog.ring_size - margin:
@@ -164,12 +170,15 @@ def main():
                 b.p.write(cmd)
                 sent += n
         el = time.time() - t0
-        print(f"\n[pos {pos}: {sent * 4 / 1e6:.1f} MB of ring words sent, {el:.0f}s elapsed]", file=sys.stderr)
+        print(f"\n[pos {pos}..{pos + batch - 1}: {sent * 4 / 1e6:.1f} MB of ring words sent, {el:.0f}s elapsed]",
+              file=sys.stderr)
+        pos += batch
     with b.lock:
         while not b.done:
             b.lock.wait(1.0)
     print()
-    print(f"{len(b.tokens)} tokens in {time.time() - t0:.0f}s")
+    print("text:", repr(sp.decode(ptoks[1:] + b.tokens)))
+    print(f"{len(b.tokens)} tokens {b.tokens} in {time.time() - t0:.0f}s")
 
 
 if __name__ == "__main__":

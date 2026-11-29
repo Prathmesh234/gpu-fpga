@@ -70,12 +70,16 @@ module ctrl #(
     output reg         d_ring,
     input  wire        d_done,
 
+    output reg         ring_mark,       // LOOPK entry: remember the ring read position
+    output reg         ring_rewind,     // LOOPK rw=1 next iteration: back to the mark
+    output reg         in_loopk,        // ring credits are held while set
     output reg  [1:0]  unit,            // 0 none, 1 VPU, 2 MXU, 3 DMA
     output reg  [31:0] cyc_total, cyc_vpu, cyc_mxu, cyc_dma,
     output reg  [15:0] pos
 );
     localparam OP_NOP = 8'h00, OP_VOP = 8'h01, OP_MXU = 8'h02, OP_DMA = 8'h03,
-               OP_SETS = 8'h04, OP_END = 8'h05, OP_SETH = 8'h06, OP_LOOP = 8'h07, OP_LOOPL = 8'h08;
+               OP_SETS = 8'h04, OP_END = 8'h05, OP_SETH = 8'h06, OP_LOOP = 8'h07, OP_LOOPL = 8'h08,
+               OP_LOOPK = 8'h09, OP_SETK = 8'h0A;
     localparam [20:0] RING = 21'h1FFFFF;
     localparam VOP_QUANT8 = 6'd24;
     localparam DMA_XROW = 4'd3, DMA_SCATTER = 4'd4;
@@ -84,7 +88,6 @@ module ctrl #(
     reg [15:0] tok, plen, ngen, emitted, samp;
     reg [IMEM_AW-1:0] pc;
     reg [127:0] ins;
-    assign d_pos = pos;
 
     // POS/TOK products, registered in S_PREP (one cycle before S_ISSUE)
     reg [20:0] p_mul, t_mul;
@@ -99,16 +102,26 @@ module ctrl #(
     reg [20:0] h_sd;            // (H >> kvshift)*hs_sd + L*ls_sd
     wire [15:0] hkv = H >> kvshift;
     reg [20:0] hk_prod, l_prod;
+    // prefill position loop
+    reg [15:0] kmax, batch, K;
+    reg [IMEM_AW-1:0] lk_start, lk_end;
+    reg        lk_rw;
+    reg [20:0] ks_sd, k_sd;     // K*ks_sd: the position's slot
+    wire [15:0] pe = pos + K;   // effective position
+    assign d_pos = pe;
     always @(posedge clk) begin
         h_scr   <= H[12:0] * hs_scr;
         h_xb    <= H[12:0] * hs_xb;
         hk_prod <= hkv[12:0] * hs_sd;
         l_prod  <= L[12:0] * ls_sd;
         h_sd    <= hk_prod + l_prod;
+        k_sd    <= K[12:0] * ks_sd;
     end
+    wire [15:0] left_in_prompt = plen - pos;
+    wire [15:0] batch_for = (pos < plen) ? ((kmax < left_in_prompt) ? kmax : left_in_prompt) : 16'd1;
 
     wire [7:0] op   = ins[`C_OP];
-    wire       skip = ins[`C_SKIP] && ((pos + 16'd1) < plen);
+    wire       skip = ins[`C_SKIP] && ((pos + batch) < plen);
     // two scalar-register read ports, selected by opcode, read in S_PREP:
     //   A = VOP s | MXU scale | DMA sreg,   B = VOP t | MXU rscale
     reg [31:0] rdA, rdB;
@@ -125,7 +138,21 @@ module ctrl #(
     // inner loop closes first; when it is done (or absent) the outer loop is checked
     task automatic advance;
         begin
-            if (in_loop && pc == lp_end && (H + 16'd1 < lp_count)) begin
+            if (in_loopk && pc == lk_end && (K + 16'd1 < batch)) begin
+                K <= K + 16'd1; pc <= lk_start; ring_rewind <= lk_rw;
+            end else if (in_loopk && pc == lk_end && !(in_loop && pc == lp_end && lp_start > lk_start)) begin
+                in_loopk <= 1'b0; K <= batch - 16'd1;
+                // the K loop was the innermost: continue with the enclosing loops
+                if (in_loop && pc == lp_end && (H + 16'd1 < lp_count)) begin H <= H + 16'd1; pc <= lp_start; end
+                else begin
+                    if (in_loop && pc == lp_end) begin in_loop <= 1'b0; H <= 16'd0; end
+                    if (in_loopl && pc == ll_end && (L + 16'd1 < ll_count)) begin L <= L + 16'd1; pc <= ll_start; end
+                    else begin
+                        if (in_loopl && pc == ll_end) begin in_loopl <= 1'b0; L <= 16'd0; end
+                        pc <= pc + 1'b1;
+                    end
+                end
+            end else if (in_loop && pc == lp_end && (H + 16'd1 < lp_count)) begin
                 H <= H + 16'd1; pc <= lp_start;
             end else begin
                 if (in_loop && pc == lp_end) begin in_loop <= 1'b0; H <= 16'd0; end
@@ -142,7 +169,9 @@ module ctrl #(
 
     always @(posedge clk) begin
         v_start <= 1'b0; m_start <= 1'b0; d_start <= 1'b0; tok_valid <= 1'b0;
+        ring_mark <= 1'b0; ring_rewind <= 1'b0;
         if (rst) begin
+            in_loopk <= 1'b0; K <= 0; kmax <= 16'd1; batch <= 16'd1; ks_sd <= 0;
             st <= S_IDLE; running <= 1'b0; unit <= 2'd0; in_loop <= 1'b0; H <= 0;
             in_loopl <= 1'b0; L <= 0; ls_sd <= 0;
             hs_scr <= 0; hs_xb <= 0; hs_sd <= 0; kvshift <= 0;
@@ -160,6 +189,7 @@ module ctrl #(
                     running <= 1'b1; pos <= 0; plen <= run_plen; ngen <= run_ngen; emitted <= 0;
                     cyc_total <= 0; cyc_vpu <= 0; cyc_mxu <= 0; cyc_dma <= 0;
                     in_loop <= 1'b0; H <= 0; in_loopl <= 1'b0; L <= 0;
+                    in_loopk <= 1'b0; kmax <= 16'd1; batch <= 16'd1; K <= 16'd0;
                     pr_raddr <= 0; st <= S_TOK0;
                 end
                 S_TOK0:  st <= S_TOK0B;
@@ -169,8 +199,8 @@ module ctrl #(
                 S_FETCH2: st <= S_ADDR;                 // IMEM data valid next cycle
                 S_ADDR:   begin ins <= im_rdata; st <= S_PREP; end
                 S_PREP: begin
-                    p_mul <= pos * ((op == OP_MXU) ? ins[`M_PSTRIDE] : ins[`D_PSTRIDE]);
-                    t_mul <= tok * ins[`D_TSTRIDE];
+                    p_mul <= pe * ((op == OP_MXU) ? ins[`M_PSTRIDE] : ins[`D_PSTRIDE]);
+                    t_mul <= (ins[`D_T_IS_H] ? H : tok) * ins[`D_TSTRIDE];
                     rdA <= sreg[sidx_a];
                     rdB <= sreg[sidx_b];
                     st <= S_ISSUE;
@@ -185,7 +215,24 @@ module ctrl #(
                         OP_SETH: begin
                             hs_scr <= ins[`H_HS_SCR]; hs_xb <= ins[`H_HS_XB];
                             hs_sd <= ins[`H_HS_SD]; kvshift <= ins[`H_KVSHIFT]; ls_sd <= ins[`H_LS_SD];
+                            ks_sd <= ins[`H_KS_SD];
                             advance();
+                        end
+                        OP_SETK: begin
+                            // first instruction of the program: fixes this run's batch
+                            kmax  <= (ins[`K_KMAX] == 0) ? 16'd1 : ins[`K_KMAX];
+                            batch <= (pos < plen) ? (((ins[`K_KMAX] == 0 ? 16'd1 : ins[`K_KMAX]) < left_in_prompt)
+                                                     ? (ins[`K_KMAX] == 0 ? 16'd1 : ins[`K_KMAX]) : left_in_prompt) : 16'd1;
+                            K     <= ((pos < plen) ? (((ins[`K_KMAX] == 0 ? 16'd1 : ins[`K_KMAX]) < left_in_prompt)
+                                                     ? (ins[`K_KMAX] == 0 ? 16'd1 : ins[`K_KMAX]) : left_in_prompt) : 16'd1) - 16'd1;
+                            advance();
+                        end
+                        OP_LOOPK: begin
+                            in_loopk <= (ins[`L_LEN] != 0);
+                            K <= 16'd0; lk_rw <= ins[`L_RW];
+                            lk_start <= pc + 1'b1; lk_end <= pc + ins[`L_LEN];
+                            ring_mark <= 1'b1;
+                            pc <= pc + 1'b1; st <= S_FETCH;
                         end
                         OP_LOOP: begin
                             in_loop <= (ins[`L_COUNT] != 0) && (ins[`L_LEN] != 0);
@@ -206,7 +253,7 @@ module ctrl #(
                             v_dst <= ins[`V_DST] + (ins[`V_DST_H] ? ((ins[`V_VOP] == VOP_QUANT8) ? h_xb : h_scr) : 13'd0);
                             v_a   <= ins[`V_A] + (ins[`V_A_H] ? h_scr : 13'd0);
                             v_b   <= ins[`V_B] + (ins[`V_B_H] ? h_scr : 13'd0);
-                            v_n   <= ins[`V_NFP] ? (pos[13:0] + ins[`V_N]) : ins[`V_N];
+                            v_n   <= ins[`V_NFP] ? (pe[13:0] + ins[`V_N]) : ins[`V_N];
                             v_ds  <= ins[`V_DS]; v_as <= ins[`V_AS]; v_bs <= ins[`V_BS];
                             v_bswap <= ins[`V_BSWAP];
                             v_s <= rdA; v_t <= rdB;
@@ -215,9 +262,9 @@ module ctrl #(
                         OP_MXU: begin
                             m_start  <= 1'b1; unit <= 2'd2;
                             m_base   <= ins[`M_BASE] + p_mul + (ins[`M_BASE_KV] ? h_sd : 21'd0);
-                            m_rows   <= ins[`M_RFP] ? (pos + ins[`M_ROWS]) : ins[`M_ROWS];
-                            m_rwords <= ins[`M_RWFP] ? ((pos + 16'd4) >> 2) : ins[`M_RWORDS];
-                            m_ncols  <= ins[`M_RWFP] ? (pos[13:0] + 14'd1) : 14'd0;
+                            m_rows   <= ins[`M_RFP] ? (pe + ins[`M_ROWS]) : ins[`M_ROWS];
+                            m_rwords <= ins[`M_RWFP] ? ((pe + 16'd4) >> 2) : ins[`M_RWORDS];
+                            m_ncols  <= ins[`M_RWFP] ? (pe[13:0] + 14'd1) : 14'd0;
                             m_rstride <= ins[`M_RSTRIDE];
                             m_fmt <= ins[`M_FMT]; m_hdr <= ins[`M_HDR];
                             m_xscale <= rdA;
@@ -231,10 +278,11 @@ module ctrl #(
                         OP_DMA: begin
                             d_start <= 1'b1; unit <= 2'd3;
                             d_mode  <= ins[`D_MODE];
-                            d_addr  <= ins[`D_BASE] + p_mul + t_mul + (ins[`D_BASE_KV] ? h_sd : 21'd0);
+                            d_addr  <= ins[`D_BASE] + p_mul + t_mul + (ins[`D_BASE_KV] ? h_sd : 21'd0)
+                                       + (ins[`D_BASE_K] ? k_sd : 21'd0);
                             d_local <= ins[`D_LOCAL] + (ins[`D_LOCAL_H] ?
                                        (((ins[`D_MODE] == DMA_XROW) || (ins[`D_MODE] == DMA_SCATTER)) ? {1'b0, h_xb} : {1'b0, h_scr}) : 14'd0);
-                            d_n     <= ins[`D_NFP] ? (pos[13:0] + ins[`D_N]) : ins[`D_N];
+                            d_n     <= ins[`D_NFP] ? (pe[13:0] + ins[`D_N]) : ins[`D_N];
                             d_stride <= ins[`D_STRIDE]; d_fmt <= ins[`D_FMT];
                             d_sval  <= rdA;
                             d_ring  <= (ins[`D_BASE] == RING);
@@ -252,18 +300,23 @@ module ctrl #(
                     end
                 end
                 S_END: begin
-                    in_loop <= 1'b0; H <= 0; in_loopl <= 1'b0; L <= 0;
-                    if ((pos + 16'd1) < plen) begin
-                        pr_raddr <= pos[PR_AW-1:0] + 1'b1; st <= S_ENDTOK;
+                    in_loop <= 1'b0; H <= 0; in_loopl <= 1'b0; L <= 0; in_loopk <= 1'b0;
+                    if ((pos + batch) < plen) begin
+                        pr_raddr <= pos[PR_AW-1:0] + batch[PR_AW-1:0]; st <= S_ENDTOK;
                     end else begin
                         tok <= samp; tok_valid <= 1'b1; tok_out <= samp;
                         emitted <= emitted + 1'b1;
                         if (emitted + 16'd1 >= ngen) st <= S_STOPW;
-                        else begin pos <= pos + 1'b1; pc <= 0; st <= S_FETCH; end
+                        else begin pos <= pos + batch; batch <= 16'd1; K <= 16'd0; pc <= 0; st <= S_FETCH; end
                     end
                 end
                 S_ENDTOK:  st <= S_ENDTOK2;
-                S_ENDTOK2: begin tok <= pr_rdata; pos <= pos + 1'b1; pc <= 0; st <= S_FETCH; end
+                S_ENDTOK2: begin
+                    tok <= pr_rdata; pos <= pos + batch; pc <= 0; st <= S_FETCH;
+                    // next run's batch (programs without SETK keep 1)
+                    batch <= ((kmax < (plen - pos - batch)) ? kmax : (plen - pos - batch));
+                    K <= ((kmax < (plen - pos - batch)) ? kmax : (plen - pos - batch)) - 16'd1;
+                end
                 // two idle cycles so host_if has sent the token's high byte
                 S_STOPW: st <= S_STOP;
                 S_STOP: begin

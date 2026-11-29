@@ -134,20 +134,30 @@ module tllm_top #(
     // ------------------------------------------------------ weight ring
     wire [20:0] ring_base; wire [4:0] ring_lg; wire ring_reset; wire [31:0] ring_written;
     reg  [31:0] ring_read;                       // words consumed by MXU/DMA since 'Q'
+    reg  [31:0] ring_markp;                      // LOOPK mark (rewind target)
+    wire        ring_mark, ring_rewind, in_loopk;
     wire [20:0] ring_mask  = (21'd1 << ring_lg) - 21'd1;
     wire [20:0] ring_pos   = ring_base + (ring_read[20:0] & ring_mask);
     wire [31:0] ring_fill  = ring_written - ring_read;
     wire [23:0] ring_avail = (ring_fill > 32'h00FFFFFF) ? 24'hFFFFFF : ring_fill[23:0];
+    wire [31:0] ring_next  = ring_read + {23'd0, (m_radv ? m_radv_len : d_radv_len)};
+    // words the host may overwrite: everything before the read position, or
+    // before the mark while a LOOPK can still rewind to it
+    wire [31:0] ring_safe  = in_loopk ? ring_markp : ring_read;
+    reg  [13:0] credit_k;
     reg         credit_valid; reg [15:0] credit_msg;
-    wire [31:0] ring_next = ring_read + {23'd0, (m_radv ? m_radv_len : d_radv_len)};
     always @(posedge sclk) begin
         credit_valid <= 1'b0;
-        if (rst || ring_reset) ring_read <= 32'd0;
-        else if (m_radv || d_radv) begin
-            ring_read <= ring_next;
-            if (ring_read[25:12] != ring_next[25:12]) begin
+        if (rst || ring_reset) begin
+            ring_read <= 32'd0; ring_markp <= 32'd0; credit_k <= 14'd0;
+        end else begin
+            if (ring_rewind) ring_read <= ring_markp;
+            else if (m_radv || d_radv) ring_read <= ring_next;
+            if (ring_mark) ring_markp <= ring_read;
+            if (ring_safe[25:12] != credit_k) begin
+                credit_k <= ring_safe[25:12];
                 credit_valid <= 1'b1;
-                credit_msg   <= {2'b10, ring_next[25:12]};
+                credit_msg <= {2'b10, ring_safe[25:12]};
             end
         end
     end
@@ -165,6 +175,7 @@ module tllm_top #(
         .m_done(m_done), .m_samp(m_samp),
         .d_start(d_start), .d_mode(d_mode), .d_addr(d_addr), .d_local(d_local), .d_n(d_n),
         .d_stride(d_stride), .d_fmt(d_fmt), .d_sval(d_sval), .d_pos(d_pos), .d_ring(d_ring), .d_done(d_done),
+        .ring_mark(ring_mark), .ring_rewind(ring_rewind), .in_loopk(in_loopk),
         .unit(unit), .cyc_total(cyc_total), .cyc_vpu(cyc_vpu), .cyc_mxu(cyc_mxu), .cyc_dma(cyc_dma), .pos(pos));
 
     vpu #(.AW(13)) u_vpu (

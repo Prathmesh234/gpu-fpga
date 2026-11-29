@@ -88,8 +88,9 @@ def tagged_words(prog, pos, tok, plen):
 def main():
     ngen = int(sys.argv[1]) if len(sys.argv) > 1 else 3
     ring_lg = int(sys.argv[2]) if len(sys.argv) > 2 else 13
+    kmax = int(sys.argv[3]) if len(sys.argv) > 3 else 1
     model = tiny_model()
-    prog = BitnetProgram(model, max_seq=16, chunk=64)
+    prog = BitnetProgram(model, max_seq=16, chunk=64, kmax=kmax)
     # untie the classifier for the test (a tied random model just repeats its input)
     from compile_llama import quant_rows, pack_rows
     rng = np.random.default_rng(99)
@@ -98,7 +99,7 @@ def main():
     # shrink the ring for the test so flow control is exercised
     prog.ring_size = 1 << ring_lg
     m = machine(prog, VpuRef())
-    prompt = [1, 7, 20]
+    prompt = [1, 7, 20, 5, 9]
     toks = m.run(prompt, ngen)
     seq_tokens = prompt + toks
     out = os.path.join(here, "..", "build", "ring_t")
@@ -112,8 +113,12 @@ def main():
     # [nwords][len bytes] so the TB can apply flow control per command
     recs = [b"Q" + struct.pack("<I", prog.ring_base)[:3] + bytes([ring_lg])]
     recs.append(b"G" + struct.pack("<HH", len(prompt), ngen) + struct.pack(f"<{len(prompt)}H", *prompt))
-    for p in range(len(prompt) + ngen - 1):
-        recs += stream_commands(prog, prog.segments(p, seq_tokens[p], len(prompt)))
+    # one segment list per run: the prompt in batches of kmax, then 1 per token
+    p, plen = 0, len(prompt)
+    while p < plen + ngen - 1:
+        batch = min(kmax, plen - p) if p < plen else 1
+        recs += stream_commands(prog, prog.segments(p, seq_tokens[p:p + batch], plen))
+        p += batch
     with open(f"{out}/stream.hex", "w") as f:
         for r in recs:
             nwords = (int.from_bytes(r[2:5], "little") * (5 if r[1] == 1 else 1)) if r[:1] == b"T" else 0
