@@ -14,6 +14,9 @@
 `define V_S 50:47
 `define V_T 46:43
 `define V_R 42:39
+`define V_DST_H 38:38
+`define V_A_H 37:37
+`define V_B_H 36:36
 `define M_BASE 118:98
 `define M_PSTRIDE 97:82
 `define M_ROWS 81:66
@@ -29,6 +32,8 @@
 `define M_OUT 16:4
 `define M_ARGMAX 3:3
 `define M_ACCUM 2:2
+`define M_BASE_KV 1:1
+`define M_HEAD_H 0:0
 `define D_MODE 118:115
 `define D_BASE 114:94
 `define D_PSTRIDE 93:78
@@ -39,5 +44,13 @@
 `define D_STRIDE 32:17
 `define D_FMT 16:15
 `define D_SREG 14:11
+`define D_BASE_KV 10:10
+`define D_LOCAL_H 9:9
 `define S_R 118:115
 `define S_IMM 31:0
+`define H_HS_SCR 118:106
+`define H_HS_XB 105:93
+`define H_HS_SD 92:72
+`define H_KVSHIFT 71:69
+`define L_COUNT 118:103
+`define L_LEN 102:93
