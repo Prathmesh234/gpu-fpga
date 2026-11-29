@@ -54,15 +54,19 @@ final norm (D), lm_head rows (int4 + fp32 row scale)        raw, only where a to
   scales the dequant: `max|w g| * r / 127`.
 - KV cache int8 with per (position, head) scales, softmax probabilities
   quantised to int8 for the P.V matvec (same as the llama2.c path).
-- lm_head: the tied embedding quantised to int4 per row (the checkpoint's is
-  full precision).
+- lm_head: the tied embedding (full precision in the checkpoint) quantised
+  per row: int4 (absmax, or GPTQ + clip search with `--cls gptq-mse`), with
+  `--cls-split 4096` int8 rows for the 4096 lowest ids (models/head_eval.py).
 
-## Cost per token (link-bound: 784 KB/s)
+## Cost per weight pass (link-bound: 1.29 MB/s; 784 KB/s before)
 
-| model | ternary weights | on the wire (base-3) | + lm_head int4 | time/token |
+| model | ternary weights | on the wire (base-3) | + lm_head int4 | time/pass |
 |-------|-----------------|----------------------|----------------|-----------|
-| large (0.7B) | 680M | 136 MB | 25 MB | ~205 s |
-| 3B | 3.2B | 644 MB | 51 MB | ~890 s |
+| large (0.7B) | 680M | 136 MB | 25 MB | 125 s (was ~205 s) |
+| 3B | 3.2B | 644 MB | 51 MB (57.8 split) | 541 s (546 s split; was ~890 s) |
+
+A pass serves up to 8 positions: the prompt, or the current token plus
+drafts (speculative verification); s/token = s/pass / tokens per pass.
 
 Scratch: large 4409 words, 3B ~7.6K of 8192. KV for the 3B: 52 words per
 (layer, head, position) -> 43k words per position: ~40 positions of context

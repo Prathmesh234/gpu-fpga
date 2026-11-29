@@ -3,7 +3,7 @@
 Status: v1 spec (the contract between the RTL units, the Python reference
 model and the compiler). Measured facts it is built on:
 
-- host -> FPGA link: 784 KB/s (8 Mbaud, libusb); FPGA -> host: ~72 KB/s; RTT 1-6 ms
+- host -> FPGA link: 1290 KB/s (12.9 Mbaud, libusb; 784 KB/s at the old 8M setting); FPGA -> host: ~54 KB/s; RTT 1-6 ms
   (docs/link.md)
 - in-package SDRAM: 8 MB, 2M x 32, 278 MB/s streaming at 72 MHz (docs/sdram.md)
 - GW2AR-18: 20.7k LUT4, 15.5k FF, 46 BSRAM (18 Kbit), DSP multipliers
@@ -15,7 +15,7 @@ model and the compiler). Measured facts it is built on:
    its own; the host sends the prompt and receives token ids (2 bytes each).
 2. **Streamed** (e.g. BitNet b1.58 3B): weights live in host RAM and stream
    over the link into an SDRAM ring buffer, continuously, in program order;
-   KV cache + activations stay on the board. Bound by bytes/token / 0.78 MB/s,
+   KV cache + activations stay on the board. Bound by bytes/token / 1.29 MB/s,
    so everything is about bits per weight on the wire (ternary: 1.6 bit) and
    tokens per weight pass (prefill, batching, speculation). (v2)
 
