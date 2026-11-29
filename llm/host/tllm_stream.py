@@ -48,7 +48,7 @@ class Packed:
         step = (CMD_WORDS // 5) * 5
         for i in range(0, n5, step):                        # ternary, base-3 packed
             w = words[i:min(i + step, n5)]
-            self.cmds.append((len(w), b"T\x01" + struct.pack("<I", len(w))[:3] + t2_to_base3(w)))
+            self.cmds.append((len(w), b"T\x01" + struct.pack("<I", len(w) // 5)[:3] + t2_to_base3(w)))
         for i in range(n5, len(words), CMD_WORDS):          # remainder / raw segments
             w = words[i:i + CMD_WORDS]
             self.cmds.append((len(w), b"T\x00" + struct.pack("<I", len(w))[:3] + w.tobytes()))

@@ -42,7 +42,8 @@ module tb;
   integer plen, ngen, k, err, t0;
   initial begin
     mem.zero(); $readmemh("build/sys_t/sdram.hex", mem.mem);
-    $readmemh("build/sys_t/imem.hex", dut.imem);
+    $readmemh("build/sys_t/imem0.hex", dut.imem0); $readmemh("build/sys_t/imem1.hex", dut.imem1);
+    $readmemh("build/sys_t/imem2.hex", dut.imem2); $readmemh("build/sys_t/imem3.hex", dut.imem3);
     $readmemh("build/sys_t/test.hex", tv);
     plen = tv[0]; ngen = tv[1];
     #320000;                                   // SDRAM init (210 us)

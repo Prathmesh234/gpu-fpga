@@ -30,7 +30,7 @@ import sizes  # noqa: E402
 TRAIN = os.path.join(llama2c.CACHE, "tinystories", "data",
                      "train-00000-of-00004-2d5a1467fff1081b.parquet")
 SPM = os.path.join(llama2c.CACHE, "llama2c_tokenizer", "tokenizer.model")
-KS = (2048, 3072, 4096, 5000, 6144, 8192, 12288, 16384, 32000)
+KS = (2048, 3072, 4096, 4500, 5000, 6144, 8192, 12288, 16384, 32000)
 
 
 def counts(name, texts, sp):
@@ -89,8 +89,8 @@ def main():
             a["tot"] += tgt.size
     s = sizes.llama2c_shape(args.model, os.path.join(llama2c.CACHE, llama2c.MODELS[args.model][0]))
     print(f"\n### {args.model} vocabulary pruning ({args.variant}; {X.shape[0] * 256} validation positions)\n")
-    combos = {"w8+c8": (sizes.I8, sizes.I8), "w8+c4g32": (sizes.I8, sizes.Fmt("int4", 32)),
-              "w4+c8": (sizes.I4, sizes.I8)}
+    combos = {"w8+c8": (sizes.I8, sizes.I8), "w8+c4": (sizes.I8, sizes.I4),   # chip formats:
+              "w4+c8": (sizes.I4, sizes.I8)}                                   # per-row scales
     print("| kept ids K | train coverage | valid OOV | ppl full softmax | ppl pruned softmax | "
           "top-1 = full | " + " | ".join(f"{c} MB (fits)" for c in combos) + " |")
     print("|---:|---:|---:|---:|---:|---:|" + "---:|" * len(combos))

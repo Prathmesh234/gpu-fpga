@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(here, "..", "ref"))
 from compile_bitnet import BitnetProgram, machine  # noqa: E402
 from compile_llama import image_to_array  # noqa: E402
 from tern_pack import pack_base3  # noqa: E402
-from vpu_np import VpuNp  # noqa: E402
+from vpu_ref import VpuRef  # noqa: E402  (bit-exact model of rtl/vpu.sv)
 
 
 class QT:
@@ -59,7 +59,7 @@ def stream_commands(prog, words_list, chunk=200):
             w = arr[i:min(i + 5 * chunk, n5)]
             codes = ((w[:, None] >> (2 * np.arange(16, dtype=np.uint32))) & 3).reshape(-1)
             trits = np.where(codes == 1, 1, np.where(codes == 3, -1, 0))
-            out.append(b"T" + bytes([1]) + struct.pack("<I", len(w))[:3] + pack_base3(trits))
+            out.append(b"T" + bytes([1]) + struct.pack("<I", len(w) // 5)[:3] + pack_base3(trits))
         # ...the rest (and everything else) raw
         for i in range(n5, len(arr), chunk):
             w = arr[i:i + chunk]
@@ -97,7 +97,7 @@ def main():
     prog.cls_words, _ = pack_rows(q, prog.cls_fmt, sc)
     # shrink the ring for the test so flow control is exercised
     prog.ring_size = 1 << ring_lg
-    m = machine(prog, VpuNp())
+    m = machine(prog, VpuRef())
     prompt = [1, 7, 20]
     toks = m.run(prompt, ngen)
     seq_tokens = prompt + toks
@@ -106,7 +106,8 @@ def main():
     top = max(b + len(w) for b, w in prog.img.items())
     img = image_to_array(prog.img, top)
     open(f"{out}/sdram.hex", "w").write("\n".join(f"{v:08x}" for v in img) + "\n")
-    open(f"{out}/imem.hex", "w").write("\n".join(f"{p:032x}" for p in prog.prog) + "\n")
+    for lane in range(4):
+        open(f"{out}/imem{lane}.hex", "w").write("\n".join(f"{(p >> (32 * lane)) & 0xFFFFFFFF:08x}" for p in prog.prog) + "\n")
     # host byte stream: Q, G, then T commands per position; each T is a record
     # [nwords][len bytes] so the TB can apply flow control per command
     recs = [b"Q" + struct.pack("<I", prog.ring_base)[:3] + bytes([ring_lg])]
@@ -115,7 +116,7 @@ def main():
         recs += stream_commands(prog, prog.segments(p, seq_tokens[p], len(prompt)))
     with open(f"{out}/stream.hex", "w") as f:
         for r in recs:
-            nwords = int.from_bytes(r[2:5], "little") if r[:1] == b"T" else 0
+            nwords = (int.from_bytes(r[2:5], "little") * (5 if r[1] == 1 else 1)) if r[:1] == b"T" else 0
             f.write(f"{nwords:06x} {len(r):06x}\n")
             f.write(" ".join(f"{x:02x}" for x in r) + "\n")
     open(f"{out}/expect.hex", "w").write(f"{ngen:04x}\n" + "".join(f"{t:04x}\n" for t in toks))

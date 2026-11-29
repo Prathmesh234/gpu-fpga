@@ -109,6 +109,11 @@ module ctrl #(
 
     wire [7:0] op   = ins[`C_OP];
     wire       skip = ins[`C_SKIP] && ((pos + 16'd1) < plen);
+    // two scalar-register read ports, selected by opcode, read in S_PREP:
+    //   A = VOP s | MXU scale | DMA sreg,   B = VOP t | MXU rscale
+    reg [31:0] rdA, rdB;
+    wire [3:0] sidx_a = (op == OP_VOP) ? ins[`V_S] : (op == OP_MXU) ? ins[`M_SCALE] : ins[`D_SREG];
+    wire [3:0] sidx_b = (op == OP_VOP) ? ins[`V_T] : ins[`M_RSCALE];
 
     localparam S_IDLE = 4'd0, S_TOK0 = 4'd1, S_TOK0B = 4'd2, S_FETCH = 4'd3, S_FETCH2 = 4'd4,
                S_ADDR = 4'd5, S_ISSUE = 4'd6, S_WAIT = 4'd7, S_END = 4'd8, S_ENDTOK = 4'd9,
@@ -166,6 +171,8 @@ module ctrl #(
                 S_PREP: begin
                     p_mul <= pos * ((op == OP_MXU) ? ins[`M_PSTRIDE] : ins[`D_PSTRIDE]);
                     t_mul <= tok * ins[`D_TSTRIDE];
+                    rdA <= sreg[sidx_a];
+                    rdB <= sreg[sidx_b];
                     st <= S_ISSUE;
                 end
                 S_ISSUE: begin
@@ -202,7 +209,7 @@ module ctrl #(
                             v_n   <= ins[`V_NFP] ? (pos[13:0] + ins[`V_N]) : ins[`V_N];
                             v_ds  <= ins[`V_DS]; v_as <= ins[`V_AS]; v_bs <= ins[`V_BS];
                             v_bswap <= ins[`V_BSWAP];
-                            v_s <= sreg[ins[`V_S]]; v_t <= sreg[ins[`V_T]];
+                            v_s <= rdA; v_t <= rdB;
                             st <= S_WAIT;
                         end
                         OP_MXU: begin
@@ -213,8 +220,8 @@ module ctrl #(
                             m_ncols  <= ins[`M_RWFP] ? (pos[13:0] + 14'd1) : 14'd0;
                             m_rstride <= ins[`M_RSTRIDE];
                             m_fmt <= ins[`M_FMT]; m_hdr <= ins[`M_HDR];
-                            m_xscale <= sreg[ins[`M_SCALE]];
-                            m_rscale <= (ins[`M_RSCALE] == 0) ? 32'h3F800000 : sreg[ins[`M_RSCALE]];
+                            m_xscale <= rdA;
+                            m_rscale <= (ins[`M_RSCALE] == 0) ? 32'h3F800000 : rdB;
                             m_xbase <= ins[`M_XBASE] + (ins[`M_HEAD_H] ? h_xb[12:4] : 9'd0);
                             m_out   <= ins[`M_OUT] + (ins[`M_HEAD_H] ? h_scr : 13'd0);
                             m_argmax <= ins[`M_ARGMAX]; m_accum <= ins[`M_ACCUM];
@@ -229,7 +236,7 @@ module ctrl #(
                                        (((ins[`D_MODE] == DMA_XROW) || (ins[`D_MODE] == DMA_SCATTER)) ? {1'b0, h_xb} : {1'b0, h_scr}) : 14'd0);
                             d_n     <= ins[`D_NFP] ? (pos[13:0] + ins[`D_N]) : ins[`D_N];
                             d_stride <= ins[`D_STRIDE]; d_fmt <= ins[`D_FMT];
-                            d_sval  <= sreg[ins[`D_SREG]];
+                            d_sval  <= rdA;
                             d_ring  <= (ins[`D_BASE] == RING);
                             st <= S_WAIT;
                         end

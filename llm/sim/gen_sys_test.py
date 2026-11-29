@@ -19,8 +19,9 @@ image = m.sdram[:meta["top"]].copy()
 out = os.path.join(here, "..", "build", "sys_t"); os.makedirs(out, exist_ok=True)
 with open(f"{out}/sdram.hex", "w") as f:
     f.write("\n".join(f"{v:08x}" for v in image) + "\n")
-with open(f"{out}/imem.hex", "w") as f:
-    f.write("\n".join(f"{p:032x}" for p in m.imem) + "\n")
+for lane in range(4):
+    with open(f"{out}/imem{lane}.hex", "w") as f:
+        f.write("\n".join(f"{(p >> (32 * lane)) & 0xFFFFFFFF:08x}" for p in m.imem) + "\n")
 toks = m.run(prompt, ngen)
 with open(f"{out}/test.hex", "w") as f:
     f.write(f"{len(prompt):04x}\n{ngen:04x}\n" + "".join(f"{t:04x}\n" for t in prompt) + "".join(f"{t:04x}\n" for t in toks))

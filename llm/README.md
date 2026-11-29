@@ -49,7 +49,17 @@ receives token ids.
 | step | model | where weights live | status |
 |------|-------|--------------------|--------|
 | 0 | link + SDRAM bring-up | — | done, on board |
-| 1 | stories260K (int8) | SDRAM | compiler + reference done; RTL integration in progress |
-| 2 | stories15M (int4, 128 ctx) | SDRAM (99% full) | compiles, coherent in the reference |
-| 3 | BitNet b1.58 large (0.7B) | host RAM, streamed | design (v2: SDRAM ring, chunked FFN, nested loops) |
-| 4 | BitNet b1.58 3B | host RAM, streamed | design |
+| 1 | stories260K (int8) | SDRAM | full-chip RTL sim bit-exact vs reference (real VPU); ~1.5 ms/token at 72 MHz |
+| 2 | stories15M (int4, 128 ctx) | SDRAM (99% full) | coherent in the reference; ~28 ms/token expected (SDRAM-bound) |
+| 3 | BitNet b1.58 large (0.7B) | host RAM, streamed | reference: 5/6 tokens = numpy model; streamed path bit-exact in RTL sim (tiny model); ~205 s/token (link-bound) |
+| 4 | BitNet b1.58 3B | host RAM, streamed | compiler fits it (low-memory program); ~890 s/token (link-bound) |
+
+Next: place & route of the full chip (first attempt was ~95% of slices;
+area cuts in progress), then first tokens on the board.
+
+## Verification ladder
+
+1. unit tests: `sim/tb_mxu.sv` (+ `gen_mxu_test.py`), `sim/tb_fifo.sv`, `sim/tb_tern.sv`, VPU/fp32 suites (`docs/vpu.md`)
+2. full chip, resident model: `sim/gen_sys_test.py` + `sim/tb_tllm.sv`
+3. full chip, streamed model: `sim/gen_ring_test.py` + `sim/tb_ring.sv`
+4. instruction-level traces RTL vs reference: `sim/ring_trace_ref.py`, `sim/diff_trace.py`

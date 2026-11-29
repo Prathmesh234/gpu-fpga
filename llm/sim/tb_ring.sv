@@ -54,7 +54,8 @@ module tb;
   reg [15:0] expv [0:255];
   initial begin
     mem.zero(); $readmemh("build/ring_t/sdram.hex", mem.mem);
-    $readmemh("build/ring_t/imem.hex", dut.imem);
+    $readmemh("build/ring_t/imem0.hex", dut.imem0); $readmemh("build/ring_t/imem1.hex", dut.imem1);
+    $readmemh("build/ring_t/imem2.hex", dut.imem2); $readmemh("build/ring_t/imem3.hex", dut.imem3);
     $readmemh("build/ring_t/expect.hex", expv);
     ngen = expv[0];
     #320000;

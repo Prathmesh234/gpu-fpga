@@ -300,7 +300,8 @@ class BitnetProgram:
             rmsnorm(OUT, OUT)                                         # inner_attn_ln, in place
             quant(OUT, D, X0)
             vec("SUM", 0, CONST + 3, 1, r=7)
-            ring_mxu(D, D // 16, X, scale=4, accum=1)                 # o_proj into the residual
+            ring_mxu(D, D // 16, OUT, scale=4)                        # o_proj (OUT is free once quantized)
+            vec("ADD", X, X, D, b=OUT)                                # residual
             rmsnorm(X, OUT)                                           # post_attention_layernorm
             quant(OUT, D, X0)
             scal("SADD", 4, 0, r=8)
@@ -336,7 +337,8 @@ class BitnetProgram:
             def chunk2():
                 E(isa.OP_DMA, mode=isa.DMA_LOAD, base=self.spill, base_kv=1, local=H1, n=C)
                 vec("QUANT8", X0, H1, C, s=3)
-                ring_mxu(D, C // 16, X, scale=4, accum=1)
+                ring_mxu(D, C // 16, OUT, scale=4)                    # down_proj column chunk
+                vec("ADD", X, X, D, b=OUT)
             loop(isa.OP_LOOP, nch, chunk2)
         loop(isa.OP_LOOPL, nl, layer)
         # final norm + lm_head (only where a token is sampled)

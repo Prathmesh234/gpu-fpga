@@ -13,24 +13,47 @@ Nothing here touches the board.
   and its tokenizer equals sentencepiece. `quant.py` defines the integer
   datapath; `test_quant.py` checks it against an int64 model.
 * **int8 costs nothing**: int8/row weights + int8 per-token activations + int8 KV cache +
-  integer attention cost **+0.4% ppl** (stories260K, stories15M; __W8_42_110__).
-* **int4 costs a lot on these tiny models**: round-to-nearest int4/row is +23% (260K),
-  +37% (15M), __W4_42_110__. The best int4 tried (GPTQ, groups of 64, int8
-  classifier) is __W4Q_ALL__. The text stays fluent, but it is a different model.
+  integer attention cost **+0.4% ppl** (260K +0.4%, 15M +0.4%, 42M +0.4%, 110M +0.2%).
+* **int4 costs a lot on the small models**: round-to-nearest int4/row is +23% (260K),
+  +37% (15M), +16% (42M) and +6% (110M). The best int4 on the chip's per-row formats
+  (GPTQ layers + int8 classifier) is +11% / +15% / +8.6% / +2.5%. Groups of 64,
+  which the chip does not have, would make that +10.6% / +10.3% / +5.5% / +1.4%.
+  The text stays fluent, but it is a different model.
 * **Post-training ternary destroys non-BitNet models** (ppl 986 / 26,159).
 * **8 MiB fit** (weights + int8 KV for 256 positions): stories260K at any
   format (0.37 MB at int8). **stories15M only with vocabulary pruning**: the
   classifier is 61% of its weights, and TinyStories uses only 13k of the 32k ids.
-  Pruned to 4096 ids it fits entirely at int8 (8.12 MB of 8.39). With the full
-  vocabulary even all-int4 is 8.62 MB. Everything else must stream at 0.78 MB/s.
+  Pruned to 4096 ids it fits entirely at int8 (8.21 MB of 8.39, with fp32 scale
+  words). With the full vocabulary even all-int4 is 8.76 MB. Everything else
+  must stream at 0.78 MB/s.
 * **BitNet b1.58** (1bitLLM large/xl/3B, fp32 master weights; Microsoft 2B-4T,
   packed 2-bit) maps onto the datapath unchanged: per-tensor absmean ternary x
   per-token int8, exact int32 accumulation. Ternary bytes/token: 169.9 MB
-  (large) to 805 MB (3B), so 4-20 minutes per token over the link. __BITNET_TLDR__
+  (large) to 805 MB (3B), so 4-20 minutes per token over the link. The exact
+  numpy reference reproduces the published perplexity: the mean of our wikitext-2
+  and C4 subsets is 12.78, equal to the README's 12.78. On the chip's formats the
+  int8 KV cache costs +0.05%, and the lm_head costs +0.09% at int8 and __B_ROW_D__ at
+  int4/row. **These models need BOS at position 0** (an attention sink):
+  windows that start without it are 8x (large) to 65x (3B) worse in perplexity.
 
 **Recommended format per model**
 
-__RECO__
+| model | runs | weights | classifier = embedding | KV cache | footprint or traffic | measured cost vs fp32 |
+|---|---|---|---|---|---|---|
+| stories260K | on board | int8/row | int8/row (512 rows) | int8, per (pos, head) | 0.40 MB stored, 0.27 MB read/token | ppl +0.4%, top-1 97.1% |
+| **stories15M** | **on board** | int8/row | int8/row, **vocabulary pruned to the 4096 most frequent ids** | int8 | 8.21 MB stored of 8.39; 7.25 MB/token | ppl +0.45% (+0.04% from pruning); 0.6% of validation tokens unreachable; argmax == full-vocab model 99.8% |
+| stories15M, full vocab | stream | int8/row | int8/row | int8 | 15.4 MB/token, 20 s/token | ppl +0.45% |
+| stories42M | stream | int4/row GPTQ (or int8/row) | int8/row, pruned to 8192 | int8 | 17.1 MB/token, 22 s (int8: 29.7 MB, 38 s) | ppl +8.6% (int8: +0.4%) |
+| stories110M | stream | int4/row GPTQ | int8/row, pruned to 8192 | int8 | 49.2 MB/token, 63 s (int8: 91.7 MB, 118 s) | ppl +2.5% (int8: +0.2%) |
+| BitNet-large | stream | ternary/tensor (native, exact) | int4/row as on the chip (int8: +0.09%) | int8 | 195.0 MB/token, 250 s (int8 head: 219.6 MB, 282 s) | head int4/row __B_ROW_D__, KV int8 +0.05%, ternary layers exact |
+
+Formats are the chip's (int8 activations per vector; int8/int4 per-row weights
+with fp32 row scales; ternary per tensor; int8 KV per (position, head); BitNet
+int4/row lm_head). Pruning at K=8192 for 42M/110M is the same vocabulary as the
+15M study (same tokenizer and data); on 42M it was measured to change ppl by
+-0.09% with 100% argmax agreement. For the streamed models int8 is the
+"accuracy" choice and GPTQ int4 the "speed" choice: it cuts traffic about 1.7x for +2.5%
+(110M) to +8.6% (42M).
 
 ## Files
 
@@ -181,39 +204,177 @@ differ. It is calibrated on 128 x 256 tokens from the first TinyStories *train*
 shard, disjoint from the evaluation slice, with 1% dampening, blocks of 128,
 and act-order for per-row scales.
 
-#### Summary: Δppl vs fp32 / top-1 agreement with fp32 (40,960 positions)
+### Summary: Δppl vs fp32 / top-1 agreement with fp32 (40,960 positions)
 
-__ACCURACY__
+| variant | weights | stories260K Δppl / top-1 | stories15M Δppl / top-1 | stories42M Δppl / top-1 | stories110M Δppl / top-1 |
+|---|---|---:|---:|---:|---:|
+| fp32 | float32 reference (run.c) | +0.0% / 100.0% | +0.0% / 100.0% | +0.0% / 100.0% | +0.0% / 100.0% |
+| a8 | fp32 weights, int8 activations | +0.1% / 98.3% | +0.3% / 97.5% | +0.4% / 97.7% | +0.1% / 98.7% |
+| w8 | int8/row all weights | +0.2% / 97.9% | +0.4% / 97.3% | +0.4% / 97.5% | +0.1% / 98.7% |
+| w8-kv8 | w8 + int8 KV cache | +0.4% / 97.1% | +0.5% / 97.3% | +0.4% / 97.4% | +0.1% / 98.6% |
+| w8-kv8-ia | w8 + int8 KV + integer attention | +0.4% / 97.1% | +0.4% / 97.3% | +0.4% / 97.4% | +0.2% / 98.5% |
+| w4 | int4/row all weights | +23.2% / 77.3% | +36.6% / 76.8% | +15.5% / 85.1% | +6.2% / 92.1% |
+| w4m | int4/row all weights, MSE clip | +18.1% / 79.5% | +43.0% / 74.9% | +36.0% / 78.4% | +4.3% / 92.7% |
+| w4g128 | int4/g128 all weights | +23.3% / 77.1% | +27.7% / 79.3% | +10.7% / 87.7% | +3.0% / 93.5% |
+| w4g64 | int4/g64 all weights | +22.4% / 77.4% | +21.6% / 81.7% | +8.4% / 88.9% | +2.5% / 94.1% |
+| w4g32 | int4/g32 all weights | +18.2% / 79.6% | +17.7% / 83.3% | +6.7% / 89.9% | +2.0% / 94.7% |
+| w4-c8 | int4/row layers, int8/row cls | +17.4% / 80.9% | +23.8% / 80.9% | +12.4% / 86.8% | +3.1% / 93.4% |
+| w4g64-c8 | int4/g64 layers, int8/row cls | +16.6% / 81.1% | +15.5% / 84.7% | +7.0% / 90.1% | +1.7% / 95.3% |
+| w8-c4 | int8/row layers, int4/row cls | +4.8% / 88.5% | +8.1% / 88.0% | +2.6% / 93.4% | +2.8% / 95.2% |
+| w8-c4g32 | int8/row layers, int4/g32 cls | +3.8% / 89.4% | +4.1% / 91.1% | +1.5% / 94.9% | +0.7% / 96.7% |
+| w4q-c8 | int4/row GPTQ layers, int8/row cls | +11.0% / 84.6% | +15.2% / 84.4% | +8.6% / 89.1% | +2.5% / 94.0% |
+| w4g64q-c8 | int4/g64 GPTQ layers, int8/row cls | +10.6% / 84.8% | +10.3% / 86.9% | +5.5% / 91.5% | +1.4% / 95.7% |
+| w4g64q-c4g32q | int4/g64 GPTQ layers, int4/g32 GPTQ cls | +13.5% / 82.2% | +14.2% / 84.7% | +6.6% / 90.7% | +2.0% / 94.8% |
+| w4g64q-c8-kv8-ia | w4g64q-c8 + int8 KV + integer attention | +11.0% / 84.5% | +10.3% / 87.0% | +5.5% / 91.5% | +1.5% / 95.6% |
+| t-c8 | ternary absmean/tensor layers, int8/row cls | +27208.1% / 5.3% | +989742.7% / 0.5% | +162885.1% / 2.2% | +18080.0% / 9.6% |
+| w4m-c8 | int4/row MSE layers, int8/row cls | +13.4% / 82.4% | +30.9% / 78.4% | +29.2% / 80.6% | — |
+| w4m-kv8-ia | w4m + int8 KV + integer attention | +18.5% / 79.5% | +43.7% / 74.9% | +35.7% / 78.6% | — |
 
-#### Reading the tables
+| model | fp32 ppl |
+|---|---:|
+| stories260K | 3.6113 |
+| stories15M | 2.6428 |
+| stories42M | 2.3006 |
+| stories110M | 2.0793 |
+
+### Per-model tables
+
+#### stories260K (40960 tokens, window 256)
+
+| variant | weights | ppl | Δppl | top-1 agree | KL nats/tok | greedy agree (256) | identical prefix |
+|---|---|---:|---:|---:|---:|---:|---:|
+| fp32 | float32 reference (run.c) | 3.6113 | +0.00% | 100.00% | 0.0000 | 100.0% | 256 |
+| a8 | fp32 weights, int8 activations | 3.6154 | +0.11% | 98.30% | 0.0010 | 99.2% | 114 |
+| w8 | int8/row all weights | 3.6176 | +0.17% | 97.92% | 0.0015 | 99.6% | 114 |
+| w8-kv8 | w8 + int8 KV cache | 3.6243 | +0.36% | 97.08% | 0.0032 | 98.0% | 61 |
+| w8-kv8-ia | w8 + int8 KV + integer attention | 3.6260 | +0.41% | 97.05% | 0.0034 | 98.0% | 110 |
+| w4 | int4/row all weights | 4.4485 | +23.18% | 77.29% | 0.2011 | 83.2% | 25 |
+| w4m | int4/row all weights, MSE clip | 4.2662 | +18.13% | 79.51% | 0.1664 | 88.3% | 20 |
+| w4g128 | int4/g128 all weights | 4.4535 | +23.32% | 77.14% | 0.2035 | 84.4% | 8 |
+| w4g64 | int4/g64 all weights | 4.4196 | +22.38% | 77.38% | 0.1972 | 82.8% | 8 |
+| w4g32 | int4/g32 all weights | 4.2696 | +18.23% | 79.63% | 0.1624 | 87.5% | 8 |
+| w4-c8 | int4/row layers, int8/row cls | 4.2388 | +17.37% | 80.94% | 0.1544 | 87.5% | 27 |
+| w4g64-c8 | int4/g64 layers, int8/row cls | 4.2102 | +16.58% | 81.08% | 0.1493 | 87.5% | 38 |
+| w8-c4 | int8/row layers, int4/row cls | 3.7855 | +4.82% | 88.46% | 0.0458 | 88.7% | 38 |
+| w8-c4g32 | int8/row layers, int4/g32 cls | 3.7495 | +3.83% | 89.44% | 0.0366 | 89.1% | 20 |
+| w4q-c8 | int4/row GPTQ layers, int8/row cls | 4.0084 | +11.00% | 84.63% | 0.1047 | 88.7% | 20 |
+| w4g64q-c8 | int4/g64 GPTQ layers, int8/row cls | 3.9925 | +10.56% | 84.84% | 0.1007 | 89.1% | 34 |
+| w4g64q-c4g32q | int4/g64 GPTQ layers, int4/g32 GPTQ cls | 4.0983 | +13.48% | 82.23% | 0.1281 | 88.3% | 34 |
+| w4g64q-c8-kv8-ia | w4g64q-c8 + int8 KV + integer attention | 4.0091 | +11.01% | 84.51% | 0.1044 | 89.5% | 38 |
+| t-c8 | ternary absmean/tensor layers, int8/row cls | 986.1823 | +27208.08% | 5.26% | 5.6262 | 8.2% | 0 |
+| w4m-c8 | int4/row MSE layers, int8/row cls | 4.0948 | +13.39% | 82.42% | 0.1280 | 88.7% | 20 |
+| w4m-kv8-ia | w4m + int8 KV + integer attention | 4.2800 | +18.52% | 79.46% | 0.1694 | 90.6% | 20 |
+
+#### stories15M (40960 tokens, window 256)
+
+| variant | weights | ppl | Δppl | top-1 agree | KL nats/tok | greedy agree (256) | identical prefix |
+|---|---|---:|---:|---:|---:|---:|---:|
+| fp32 | float32 reference (run.c) | 2.6428 | +0.00% | 100.00% | 0.0000 | 100.0% | 256 |
+| a8 | fp32 weights, int8 activations | 2.6516 | +0.33% | 97.52% | 0.0030 | 98.0% | 54 |
+| w8 | int8/row all weights | 2.6531 | +0.39% | 97.29% | 0.0038 | 98.0% | 45 |
+| w8-kv8 | w8 + int8 KV cache | 2.6548 | +0.45% | 97.31% | 0.0040 | 98.4% | 205 |
+| w8-kv8-ia | w8 + int8 KV + integer attention | 2.6524 | +0.37% | 97.29% | 0.0044 | 98.0% | 34 |
+| w4 | int4/row all weights | 3.6108 | +36.63% | 76.81% | 0.3102 | 75.4% | 18 |
+| w4m | int4/row all weights, MSE clip | 3.7803 | +43.04% | 74.91% | 0.3602 | 78.1% | 19 |
+| w4g128 | int4/g128 all weights | 3.3748 | +27.70% | 79.31% | 0.2438 | 78.5% | 19 |
+| w4g64 | int4/g64 all weights | 3.2133 | +21.59% | 81.69% | 0.1916 | 79.7% | 19 |
+| w4g32 | int4/g32 all weights | 3.1094 | +17.66% | 83.32% | 0.1570 | 81.6% | 19 |
+| w4-c8 | int4/row layers, int8/row cls | 3.2721 | +23.81% | 80.88% | 0.2127 | 83.6% | 18 |
+| w4g64-c8 | int4/g64 layers, int8/row cls | 3.0517 | +15.47% | 84.74% | 0.1394 | 84.0% | 19 |
+| w8-c4 | int8/row layers, int4/row cls | 2.8561 | +8.07% | 88.04% | 0.0786 | 87.5% | 29 |
+| w8-c4g32 | int8/row layers, int4/g32 cls | 2.7522 | +4.14% | 91.11% | 0.0397 | 93.8% | 24 |
+| w4q-c8 | int4/row GPTQ layers, int8/row cls | 3.0454 | +15.24% | 84.44% | 0.1388 | 85.9% | 18 |
+| w4g64q-c8 | int4/g64 GPTQ layers, int8/row cls | 2.9160 | +10.34% | 86.89% | 0.0994 | 87.5% | 22 |
+| w4g64q-c4g32q | int4/g64 GPTQ layers, int4/g32 GPTQ cls | 3.0178 | +14.19% | 84.66% | 0.1335 | 88.7% | 22 |
+| w4g64q-c8-kv8-ia | w4g64q-c8 + int8 KV + integer attention | 2.9157 | +10.33% | 87.04% | 0.0996 | 89.8% | 22 |
+| t-c8 | ternary absmean/tensor layers, int8/row cls | 26159.2743 | +989742.69% | 0.49% | 9.1560 | 0.8% | 0 |
+| w4m-c8 | int4/row MSE layers, int8/row cls | 3.4588 | +30.88% | 78.43% | 0.2704 | 80.5% | 21 |
+| w4m-kv8-ia | w4m + int8 KV + integer attention | 3.7985 | +43.73% | 74.92% | 0.3637 | 77.0% | 19 |
+
+#### stories42M (40960 tokens, window 256)
+
+| variant | weights | ppl | Δppl | top-1 agree | KL nats/tok | greedy agree (256) | identical prefix |
+|---|---|---:|---:|---:|---:|---:|---:|
+| fp32 | float32 reference (run.c) | 2.3006 | +0.00% | 100.00% | 0.0000 | 100.0% | 256 |
+| a8 | fp32 weights, int8 activations | 2.3088 | +0.36% | 97.67% | 0.0034 | 97.3% | 51 |
+| w8 | int8/row all weights | 2.3105 | +0.43% | 97.47% | 0.0039 | 98.8% | 51 |
+| w8-kv8 | w8 + int8 KV cache | 2.3098 | +0.40% | 97.44% | 0.0040 | 98.0% | 51 |
+| w8-kv8-ia | w8 + int8 KV + integer attention | 2.3103 | +0.42% | 97.39% | 0.0042 | 98.8% | 41 |
+| w4 | int4/row all weights | 2.6581 | +15.54% | 85.10% | 0.1431 | 90.6% | 18 |
+| w4m | int4/row all weights, MSE clip | 3.1279 | +35.96% | 78.40% | 0.3086 | 86.7% | 29 |
+| w4g128 | int4/g128 all weights | 2.5456 | +10.65% | 87.69% | 0.0971 | 90.2% | 24 |
+| w4g64 | int4/g64 all weights | 2.4949 | +8.45% | 88.90% | 0.0795 | 92.6% | 18 |
+| w4g32 | int4/g32 all weights | 2.4546 | +6.70% | 89.93% | 0.0643 | 92.6% | 19 |
+| w4-c8 | int4/row layers, int8/row cls | 2.5869 | +12.45% | 86.79% | 0.1159 | 89.5% | 18 |
+| w4g64-c8 | int4/g64 layers, int8/row cls | 2.4613 | +6.99% | 90.07% | 0.0657 | 96.9% | 34 |
+| w8-c4 | int8/row layers, int4/row cls | 2.3606 | +2.61% | 93.38% | 0.0255 | 96.1% | 63 |
+| w8-c4g32 | int8/row layers, int4/g32 cls | 2.3357 | +1.53% | 94.92% | 0.0147 | 96.9% | 18 |
+| w4q-c8 | int4/row GPTQ layers, int8/row cls | 2.4994 | +8.64% | 89.12% | 0.0813 | 91.4% | 33 |
+| w4g64q-c8 | int4/g64 GPTQ layers, int8/row cls | 2.4265 | +5.47% | 91.53% | 0.0495 | 93.4% | 18 |
+| w4g64q-c4g32q | int4/g64 GPTQ layers, int4/g32 GPTQ cls | 2.4527 | +6.61% | 90.71% | 0.0595 | 91.8% | 18 |
+| w4g64q-c8-kv8-ia | w4g64q-c8 + int8 KV + integer attention | 2.4274 | +5.51% | 91.49% | 0.0498 | 92.6% | 18 |
+| t-c8 | ternary absmean/tensor layers, int8/row cls | 3749.5579 | +162885.13% | 2.23% | 7.3750 | 1.2% | 2 |
+| w4m-c8 | int4/row MSE layers, int8/row cls | 2.9726 | +29.21% | 80.58% | 0.2570 | 88.3% | 32 |
+| w4m-kv8-ia | w4m + int8 KV + integer attention | 3.1221 | +35.71% | 78.56% | 0.3074 | 87.1% | 29 |
+
+#### stories110M (40960 tokens, window 256)
+
+| variant | weights | ppl | Δppl | top-1 agree | KL nats/tok | greedy agree (256) | identical prefix |
+|---|---|---:|---:|---:|---:|---:|---:|
+| fp32 | float32 reference (run.c) | 2.0793 | +0.00% | 100.00% | 0.0000 | 100.0% | 256 |
+| a8 | fp32 weights, int8 activations | 2.0817 | +0.11% | 98.66% | 0.0011 | 98.0% | 72 |
+| w8 | int8/row all weights | 2.0819 | +0.13% | 98.70% | 0.0012 | 98.8% | 33 |
+| w8-kv8 | w8 + int8 KV cache | 2.0824 | +0.15% | 98.55% | 0.0012 | 98.0% | 33 |
+| w8-kv8-ia | w8 + int8 KV + integer attention | 2.0828 | +0.17% | 98.53% | 0.0013 | 98.8% | 33 |
+| w4 | int4/row all weights | 2.2090 | +6.24% | 92.13% | 0.0607 | 89.8% | 33 |
+| w4m | int4/row all weights, MSE clip | 2.1694 | +4.33% | 92.65% | 0.0434 | 92.6% | 18 |
+| w4g128 | int4/g128 all weights | 2.1420 | +3.01% | 93.52% | 0.0283 | 93.8% | 18 |
+| w4g64 | int4/g64 all weights | 2.1316 | +2.52% | 94.09% | 0.0234 | 95.3% | 33 |
+| w4g32 | int4/g32 all weights | 2.1208 | +1.99% | 94.75% | 0.0187 | 96.5% | 57 |
+| w4-c8 | int4/row layers, int8/row cls | 2.1440 | +3.11% | 93.41% | 0.0313 | 91.8% | 18 |
+| w4g64-c8 | int4/g64 layers, int8/row cls | 2.1149 | +1.71% | 95.34% | 0.0167 | 92.6% | 33 |
+| w8-c4 | int8/row layers, int4/row cls | 2.1374 | +2.79% | 95.24% | 0.0270 | 91.8% | 29 |
+| w8-c4g32 | int8/row layers, int4/g32 cls | 2.0949 | +0.75% | 96.70% | 0.0064 | 96.1% | 57 |
+| w4q-c8 | int4/row GPTQ layers, int8/row cls | 2.1320 | +2.53% | 94.04% | 0.0252 | 92.6% | 18 |
+| w4g64q-c8 | int4/g64 GPTQ layers, int8/row cls | 2.1078 | +1.37% | 95.68% | 0.0138 | 94.5% | 97 |
+| w4g64q-c4g32q | int4/g64 GPTQ layers, int4/g32 GPTQ cls | 2.1204 | +1.98% | 94.80% | 0.0180 | 94.5% | 57 |
+| w4g64q-c8-kv8-ia | w4g64q-c8 + int8 KV + integer attention | 2.1100 | +1.48% | 95.62% | 0.0138 | 93.4% | 99 |
+| t-c8 | ternary absmean/tensor layers, int8/row cls | 378.0214 | +18079.95% | 9.56% | 5.1973 | 12.9% | 0 |
+
+### Reading the tables
 
 * **int8 is free at every size**: all-int8 (`w8`) costs +0.2-0.4%, and int8 KV
   plus integer attention add at most 0.1% more. Most of that small cost is the
   per-token activation quantizer (`a8` alone: +0.1 / +0.3 / +0.4%); int8/row
   weights add only about 0.05%.
 * **int4 sensitivity falls with model size**. RTN int4/row is
-  +23% / +37% / +16% / __W4R110__ for 260K / 15M / 42M / 110M, and groups help
+  +23% / +37% / +16% / +6.2% for 260K / 15M / 42M / 110M, and groups help
   monotonically (42M: g128 +10.7%, g64 +8.5%, g32 +6.7%). For stories260K, groups
   of 64 or 128 are the same as per-row for the 64-wide matrices.
 * **The classifier/embedding table is the most fragile tensor.** int8 layers with
-  an int4/row classifier (`w8-c4`) cost +4.8% / +8.1% / +2.6% / __WC4110__;
+  an int4/row classifier (`w8-c4`) cost +4.8% / +8.1% / +2.6% / +2.8%;
   int4/g32 for the classifier halves that (`w8-c4g32`).
 * **GPTQ is worth about a third of the int4 damage** (15M: int4/g64 layers +
   int8 classifier goes from +15.5% to +10.3%). It changes only offline tooling,
   not the hardware format.
-* **MSE-clipped scales are worse than plain absmax** for 15M and 42M (+43% and +36%
-  at int4/row). Do not use weight-space MSE clipping.
-* **Ternary post-training quantization is unusable** (ppl 986 / 26,159 / 3,750 / __T110PPL__).
+* **MSE-clipped scales are unreliable**: better than absmax for 260K and 110M
+  (+18% vs +23%, +4.3% vs +6.2%), much worse for 15M and 42M (+43% vs +37%,
+  +36% vs +16%). Weight-space error is the wrong objective; GPTQ is consistently better.
+* **The chip's per-row formats**: GPTQ int4/row layers + int8 classifier
+  (`w4q-c8`) is +11% / +15% / +8.6% / +2.5%. Per-group scales would buy another
+  third (`w4g64q-c8`), at the cost of a scale multiply every G MACs.
+* **Ternary post-training quantization is unusable** (ppl 986 / 26,159 / 3,750 / 378).
 
 ## 4. Sizes: bytes per token and the 8 MiB question (`sizes.py`)
 
 Rules: bytes/token = all layer matrices + the classifier + one embedding row +
-norms, including fp16 scales (int8 1 B, int4 0.5 B, ternary 2 bits). Storage =
-layers + embedding table (once when tied) + norms + an **int8 KV cache for 256
-positions** (plus fp16 per-(position, head) scales). Fits = storage <= 8 MiB =
+norms (fp16), including the scales as fp32 words, as in the chip's image (int8 1 B,
+int4 0.5 B, ternary 2 bits). Storage = layers + embedding table (once when tied)
++ norms + an **int8 KV cache for 256 positions** plus an fp32 scale per
+(position, head). `sizes.py --fp16-scales` gives the 2-byte-scale variant. Fits = storage <= 8 MiB =
 8,388,608 B. Streaming time = bytes/token / 0.78 MB/s (the measured link).
 
-#### Parameter counts
+### Parameter counts
 
 | model | layers x dim | layer matmul params | classifier = embedding (V x dim) | cls share |
 |---|---|---:|---:|---:|
@@ -226,78 +387,79 @@ positions** (plus fp16 per-(position, head) scales). Fits = storage <= 8 MiB =
 | bitnet_b1_58-3B | 26 x 3200 | 3,221,504,000 | 102,406,400 (32002 x 3200) | 3% |
 | bitnet-b1.58-2B-4T | 30 x 2560 | 2,084,044,800 | 328,335,360 (128256 x 2560) | 14% |
 
-#### llama2.c models: bytes/token and 8 MiB fit (int8 KV cache, 256 positions)
+### llama2.c models: bytes/token and 8 MiB fit (int8 KV cache, 256 positions, fp32 scales)
 
 | model | variant | layers MB | classifier MB | **bytes/token MB** | KV MB | storage MB | fits 8 MiB | stream s/tok |
 |---|---|---:|---:|---:|---:|---:|:-:|---:|
-| stories260K | fp32 | 0.906 | 0.131 | **1.039** | 0.102 | 1.141 | yes | 1.33 |
-| stories260K | w8 | 0.233 | 0.034 | **0.268** | 0.102 | 0.370 | yes | 0.34 |
-| stories260K | w4 / w4m | 0.119 | 0.017 | **0.138** | 0.102 | 0.240 | yes | 0.18 |
-| stories260K | w4g128 | 0.120 | 0.017 | **0.139** | 0.102 | 0.241 | yes | 0.18 |
-| stories260K | w4g64 | 0.121 | 0.017 | **0.139** | 0.102 | 0.242 | yes | 0.18 |
-| stories260K | w4g32 | 0.128 | 0.018 | **0.148** | 0.102 | 0.250 | yes | 0.19 |
-| stories260K | w4-c8 / w4m-c8 | 0.119 | 0.034 | **0.155** | 0.102 | 0.257 | yes | 0.20 |
-| stories260K | w4g64-c8 | 0.121 | 0.034 | **0.156** | 0.102 | 0.258 | yes | 0.20 |
-| stories260K | w8-c4 | 0.233 | 0.017 | **0.251** | 0.102 | 0.354 | yes | 0.32 |
-| stories260K | w4-c4g32 | 0.119 | 0.018 | **0.139** | 0.102 | 0.242 | yes | 0.18 |
-| stories260K | t-c8 | 0.057 | 0.034 | **0.092** | 0.102 | 0.194 | yes | 0.12 |
-| stories15M | fp32 | 23.9 | 36.9 | **60.8** | 0.922 | 61.7 | no | 77.90 |
-| stories15M | w8 | 6.008 | 9.280 | **15.3** | 0.922 | 16.2 | no | 19.61 |
-| stories15M | w4 / w4m | 3.022 | 4.672 | **7.701** | 0.922 | 8.623 | no | 9.87 |
-| stories15M | w4g128 | 3.103 | 4.800 | **7.911** | 0.922 | 8.833 | no | 10.14 |
-| stories15M | w4g64 | 3.189 | 4.928 | **8.124** | 0.922 | 9.046 | no | 10.42 |
-| stories15M | w4g32 | 3.359 | 5.184 | **8.551** | 0.922 | 9.472 | no | 10.96 |
-| stories15M | w4-c8 / w4m-c8 | 3.022 | 9.280 | **12.3** | 0.922 | 13.2 | no | 15.78 |
-| stories15M | w4g64-c8 | 3.189 | 9.280 | **12.5** | 0.922 | 13.4 | no | 16.00 |
-| stories15M | w8-c4 | 6.008 | 4.672 | **10.7** | 0.922 | 11.6 | no | 13.70 |
-| stories15M | w4-c4g32 | 3.022 | 5.184 | **8.213** | 0.922 | 9.135 | no | 10.53 |
-| stories15M | t-c8 | 1.493 | 9.280 | **10.8** | 0.922 | 11.7 | no | 13.82 |
-| stories42M | fp32 | 101.2 | 65.5 | **166.7** | 2.163 | 168.9 | no | 213.77 |
-| stories42M | w8 | 25.4 | 16.4 | **41.8** | 2.163 | 44.0 | no | 53.65 |
-| stories42M | w4 / w4m | 12.7 | 8.256 | **21.0** | 2.163 | 23.2 | no | 26.93 |
-| stories42M | w4g128 | 13.0 | 8.448 | **21.5** | 2.163 | 23.7 | no | 27.58 |
-| stories42M | w4g64 | 13.4 | 8.704 | **22.2** | 2.163 | 24.3 | no | 28.42 |
-| stories42M | w4g32 | 14.2 | 9.216 | **23.5** | 2.163 | 25.6 | no | 30.08 |
-| stories42M | w4-c8 / w4m-c8 | 12.7 | 16.4 | **29.2** | 2.163 | 31.4 | no | 37.44 |
-| stories42M | w4g64-c8 | 13.4 | 16.4 | **29.9** | 2.163 | 32.1 | no | 38.34 |
-| stories42M | w8-c4 | 25.4 | 8.256 | **33.7** | 2.163 | 35.8 | no | 43.15 |
-| stories42M | w4-c4g32 | 12.7 | 9.216 | **22.0** | 2.163 | 24.1 | no | 28.16 |
-| stories42M | t-c8 | 6.324 | 16.4 | **22.8** | 2.163 | 25.0 | no | 29.22 |
-| stories110M | fp32 | 339.7 | 98.3 | **438.1** | 4.866 | 442.9 | no | 561.65 |
-| stories110M | w8 | 85.1 | 24.6 | **109.8** | 4.866 | 114.7 | no | 140.77 |
-| stories110M | w4 / w4m | 42.7 | 12.4 | **55.0** | 4.866 | 59.9 | no | 70.58 |
-| stories110M | w4g128 | 43.8 | 12.7 | **56.5** | 4.866 | 61.4 | no | 72.44 |
-| stories110M | w4g64 | 45.1 | 13.1 | **58.2** | 4.866 | 63.1 | no | 74.64 |
-| stories110M | w4g32 | 47.8 | 13.8 | **61.6** | 4.866 | 66.5 | no | 79.02 |
-| stories110M | w4-c8 / w4m-c8 | 42.7 | 24.6 | **67.3** | 4.866 | 72.2 | no | 86.33 |
-| stories110M | w4g64-c8 | 45.1 | 24.6 | **69.8** | 4.866 | 74.7 | no | 89.49 |
-| stories110M | w8-c4 | 85.1 | 12.4 | **97.5** | 4.866 | 102.4 | no | 125.02 |
-| stories110M | w4-c4g32 | 42.7 | 13.8 | **56.5** | 4.866 | 61.4 | no | 72.46 |
-| stories110M | t-c8 | 21.2 | 24.6 | **45.9** | 4.866 | 50.8 | no | 58.86 |
+| stories260K | fp32 | 0.906 | 0.131 | **1.039** | 0.123 | 1.162 | yes | 1.33 |
+| stories260K | w8 | 0.239 | 0.035 | **0.275** | 0.123 | 0.398 | yes | 0.35 |
+| stories260K | w4 / w4m | 0.125 | 0.018 | **0.145** | 0.123 | 0.268 | yes | 0.19 |
+| stories260K | w4g128 | 0.127 | 0.018 | **0.146** | 0.123 | 0.269 | yes | 0.19 |
+| stories260K | w4g64 | 0.128 | 0.018 | **0.148** | 0.123 | 0.271 | yes | 0.19 |
+| stories260K | w4g32 | 0.142 | 0.020 | **0.164** | 0.123 | 0.287 | yes | 0.21 |
+| stories260K | w4-c8 / w4m-c8 | 0.125 | 0.035 | **0.162** | 0.123 | 0.284 | yes | 0.21 |
+| stories260K | w4g64-c8 | 0.128 | 0.035 | **0.164** | 0.123 | 0.287 | yes | 0.21 |
+| stories260K | w8-c4 | 0.239 | 0.018 | **0.258** | 0.123 | 0.381 | yes | 0.33 |
+| stories260K | w4-c4g32 | 0.125 | 0.020 | **0.147** | 0.123 | 0.270 | yes | 0.19 |
+| stories260K | t-c8 | 0.057 | 0.035 | **0.093** | 0.123 | 0.216 | yes | 0.12 |
+| stories15M | fp32 | 23.9 | 36.9 | **60.8** | 0.958 | 61.7 | no | 77.90 |
+| stories15M | w8 | 6.043 | 9.344 | **15.4** | 0.958 | 16.4 | no | 19.74 |
+| stories15M | w4 / w4m | 3.057 | 4.736 | **7.801** | 0.958 | 8.759 | no | 10.00 |
+| stories15M | w4g128 | 3.221 | 4.992 | **8.221** | 0.958 | 9.179 | no | 10.54 |
+| stories15M | w4g64 | 3.391 | 5.248 | **8.647** | 0.958 | 9.605 | no | 11.09 |
+| stories15M | w4g32 | 3.732 | 5.760 | **9.500** | 0.958 | 10.5 | no | 12.18 |
+| stories15M | w4-c8 / w4m-c8 | 3.057 | 9.344 | **12.4** | 0.958 | 13.4 | no | 15.91 |
+| stories15M | w4g64-c8 | 3.391 | 9.344 | **12.7** | 0.958 | 13.7 | no | 16.34 |
+| stories15M | w8-c4 | 6.043 | 4.736 | **10.8** | 0.958 | 11.7 | no | 13.83 |
+| stories15M | w4-c4g32 | 3.057 | 5.760 | **8.825** | 0.958 | 9.783 | no | 11.31 |
+| stories15M | t-c8 | 1.493 | 9.344 | **10.8** | 0.958 | 11.8 | no | 13.90 |
+| stories42M | fp32 | 101.2 | 65.5 | **166.7** | 2.228 | 169.0 | no | 213.77 |
+| stories42M | w8 | 25.5 | 16.5 | **42.0** | 2.228 | 44.2 | no | 53.84 |
+| stories42M | w4 / w4m | 12.8 | 8.320 | **21.2** | 2.228 | 23.4 | no | 27.12 |
+| stories42M | w4g128 | 13.4 | 8.704 | **22.2** | 2.228 | 24.4 | no | 28.42 |
+| stories42M | w4g64 | 14.2 | 9.216 | **23.5** | 2.228 | 25.7 | no | 30.09 |
+| stories42M | w4g32 | 15.8 | 10.2 | **26.1** | 2.228 | 28.3 | no | 33.42 |
+| stories42M | w4-c8 / w4m-c8 | 12.8 | 16.5 | **29.3** | 2.228 | 31.6 | no | 37.63 |
+| stories42M | w4g64-c8 | 14.2 | 16.5 | **30.8** | 2.228 | 33.0 | no | 39.45 |
+| stories42M | w8-c4 | 25.5 | 8.320 | **33.8** | 2.228 | 36.0 | no | 43.34 |
+| stories42M | w4-c4g32 | 12.8 | 10.2 | **23.1** | 2.228 | 25.3 | no | 29.58 |
+| stories42M | t-c8 | 6.324 | 16.5 | **22.9** | 2.228 | 25.1 | no | 29.30 |
+| stories110M | fp32 | 339.7 | 98.3 | **438.1** | 5.014 | 443.1 | no | 561.65 |
+| stories110M | w8 | 85.3 | 24.7 | **110.1** | 5.014 | 115.1 | no | 141.10 |
+| stories110M | w4 / w4m | 42.8 | 12.4 | **55.3** | 5.014 | 60.3 | no | 70.90 |
+| stories110M | w4g128 | 45.1 | 13.1 | **58.2** | 5.014 | 63.2 | no | 74.64 |
+| stories110M | w4g64 | 47.8 | 13.8 | **61.6** | 5.014 | 66.7 | no | 79.02 |
+| stories110M | w4g32 | 53.1 | 15.4 | **68.5** | 5.014 | 73.5 | no | 87.80 |
+| stories110M | w4-c8 / w4m-c8 | 42.8 | 24.7 | **67.6** | 5.014 | 72.6 | no | 86.66 |
+| stories110M | w4g64-c8 | 47.8 | 24.7 | **72.5** | 5.014 | 77.5 | no | 92.97 |
+| stories110M | w8-c4 | 85.3 | 12.4 | **97.8** | 5.014 | 102.8 | no | 125.35 |
+| stories110M | w4-c4g32 | 42.8 | 15.4 | **58.2** | 5.014 | 63.3 | no | 74.68 |
+| stories110M | t-c8 | 21.2 | 24.7 | **46.0** | 5.014 | 51.0 | no | 58.95 |
 
-#### BitNet models (ternary layer weights; 2-bit packing, 1.6-bit in brackets)
+### BitNet models (ternary layer weights; 2-bit packing, 1.6-bit in brackets)
 
 | model | variant | ternary layers MB | head MB | **bytes/token MB** | KV MB (256) | stream s/tok |
 |---|---|---:|---:|---:|---:|---:|
-| bitnet_b1_58-large | ternary + fp16 head | 169.9 (135.9) | 98.3 | **268.6** (234.6) | 19.3 | 344 (301) |
-| bitnet_b1_58-large | ternary + int8 head | 169.9 (135.9) | 49.2 | **219.5** (185.5) | 19.3 | 281 (238) |
-| bitnet_b1_58-large | ternary + int4/g64 head | 169.9 (135.9) | 26.1 | **196.4** (162.4) | 19.3 | 252 (208) |
-| bitnet_b1_58-xl | ternary + fp16 head | 301.9 (241.6) | 131.1 | **433.6** (373.2) | 26.0 | 556 (478) |
-| bitnet_b1_58-xl | ternary + int8 head | 301.9 (241.6) | 65.6 | **368.1** (307.7) | 26.0 | 472 (395) |
-| bitnet_b1_58-xl | ternary + int4/g64 head | 301.9 (241.6) | 34.8 | **337.3** (276.9) | 26.0 | 432 (355) |
-| bitnet_b1_58-3B | ternary + fp16 head | 805.4 (644.3) | 204.8 | **1011.2** (850.1) | 43.5 | 1296 (1090) |
-| bitnet_b1_58-3B | ternary + int8 head | 805.4 (644.3) | 102.5 | **908.8** (747.7) | 43.5 | 1165 (959) |
-| bitnet_b1_58-3B | ternary + int4/g64 head | 805.4 (644.3) | 54.4 | **860.7** (699.7) | 43.5 | 1104 (897) |
-| bitnet-b1.58-2B-4T | ternary + fp16 head | 521.0 (416.8) | 656.7 | **1178.6** (1074.4) | 9.984 | 1511 (1377) |
-| bitnet-b1.58-2B-4T | ternary + int8 head | 521.0 (416.8) | 328.6 | **850.5** (746.3) | 9.984 | 1090 (957) |
-| bitnet-b1.58-2B-4T | ternary + int4/g64 head | 521.0 (416.8) | 174.4 | **696.3** (592.1) | 9.984 | 893 (759) |
+| bitnet_b1_58-large | ternary + fp16 head | 169.9 (135.9) | 98.3 | **268.6** (234.6) | 19.7 | 344 (301) |
+| bitnet_b1_58-large | ternary + int8 head | 169.9 (135.9) | 49.3 | **219.6** (185.6) | 19.7 | 282 (238) |
+| bitnet_b1_58-large | ternary + int4/row head (chip) | 169.9 (135.9) | 24.7 | **195.0** (161.0) | 19.7 | 250 (206) |
+| bitnet_b1_58-xl | ternary + fp16 head | 301.9 (241.6) | 131.1 | **433.6** (373.2) | 26.7 | 556 (478) |
+| bitnet_b1_58-xl | ternary + int8 head | 301.9 (241.6) | 65.7 | **368.2** (307.8) | 26.7 | 472 (395) |
+| bitnet_b1_58-xl | ternary + int4/row head (chip) | 301.9 (241.6) | 32.9 | **335.4** (275.0) | 26.7 | 430 (353) |
+| bitnet_b1_58-3B | ternary + fp16 head | 805.4 (644.3) | 204.8 | **1011.2** (850.1) | 44.3 | 1296 (1090) |
+| bitnet_b1_58-3B | ternary + int8 head | 805.4 (644.3) | 102.5 | **908.9** (747.8) | 44.3 | 1165 (959) |
+| bitnet_b1_58-3B | ternary + int4/row head (chip) | 805.4 (644.3) | 51.3 | **857.7** (696.6) | 44.3 | 1100 (893) |
+| bitnet-b1.58-2B-4T | ternary + fp16 head | 521.0 (416.8) | 656.7 | **1178.6** (1074.4) | 10.1 | 1511 (1377) |
+| bitnet-b1.58-2B-4T | ternary + int8 head | 521.0 (416.8) | 328.8 | **850.7** (746.5) | 10.1 | 1091 (957) |
+| bitnet-b1.58-2B-4T | ternary + int4/row head (chip) | 521.0 (416.8) | 164.7 | **686.6** (582.4) | 10.1 | 880 (747) |
 
 Reading the table: **only stories260K fits** with the full vocabulary.
-stories15M is 8.62 MB at int4 everywhere, over the 8.39 MB budget, because its
+stories15M is 8.76 MB at int4 everywhere, over the 8.39 MB budget, because its
 32000 x 288 classifier is 61% of the weights. Everything else is streamed, and
 then bytes/token sets the speed: 0.78 MB/s means stories15M at int8 takes
-about 20 s/token and stories110M at int4 about 70 s/token. The fp16 scales add
-1.4% (int4/row, K=288), 3.1% (g128), 6.25% (g64) and 12.5% (g32) to the int4 bytes.
+about 20 s/token and stories110M at int4 about 70 s/token. The fp32 scale words
+add 2.8% to int4/row (K=288) and 1.4% to int8/row. Per-group fp32 scales would add
+6.25% (g128) to 25% (g32) to int4, half that with fp16 scales.
 
 ### Vocabulary pruning (surprise #2: the classifier is most of stories15M)
 
@@ -309,17 +471,17 @@ the dominant tensor 4-8x. The kept rows quantize exactly as before, since
 scales are per row. On the 40,960-position slice (`vocab_prune.py stories15M
 --variant w8`, int8 weights):
 
-| kept ids K | train coverage | valid OOV | ppl full softmax | ppl pruned softmax | top-1 = full | w8+c8 MB (fits) | w8+c4g32 MB (fits) | w4+c8 MB (fits) |
+| kept ids K | train coverage | valid OOV | ppl full softmax | ppl pruned softmax | top-1 = full | w8+c8 MB (fits) | w8+c4 MB (fits) | w4+c8 MB (fits) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2048 | 96.5123% | 3.6915% | 2.5680 | 2.5312 | 98.12% | 7.53 (yes) | 7.27 (yes) | 4.54 (yes) |
-| 3072 | 98.7143% | 1.4398% | 2.6224 | 2.6086 | 99.38% | 7.83 (yes) | 7.43 (yes) | 4.84 (yes) |
-| 4096 | 99.5256% | 0.6132% | 2.6402 | 2.6362 | 99.78% | 8.12 (yes) | 7.60 (yes) | 5.14 (yes) |
-| 5000 | 99.7775% | 0.3577% | 2.6458 | 2.6441 | 99.91% | 8.39 (yes) | 7.75 (yes) | 5.40 (yes) |
-| 6144 | 99.9052% | 0.2304% | 2.6480 | 2.6474 | 100.00% | 8.72 (no) | 7.93 (yes) | 5.73 (yes) |
-| 8192 | 99.9763% | 0.1612% | 2.6517 | 2.6514 | 100.00% | 9.31 (no) | 8.26 (yes) | 6.33 (yes) |
-| 12288 | 99.9993% | 0.1372% | 2.6523 | 2.6522 | 100.00% | 10.50 (no) | 8.93 (no) | 7.51 (yes) |
-| 16384 | 100.0000% | 0.0208% | 2.6523 | 2.6522 | 100.00% | 11.69 (no) | 9.59 (no) | 8.70 (no) |
-| 32000 | 100.0000% | 0.0000% | 2.6531 | 2.6531 | 100.00% | 16.22 (no) | 12.12 (no) | 13.23 (no) |
+| 2048 | 96.5123% | 3.6915% | 2.5680 | 2.5312 | 98.12% | 7.61 (yes) | 7.31 (yes) | 4.62 (yes) |
+| 3072 | 98.7143% | 1.4398% | 2.6224 | 2.6086 | 99.38% | 7.91 (yes) | 7.46 (yes) | 4.92 (yes) |
+| 4096 | 99.5256% | 0.6132% | 2.6402 | 2.6362 | 99.78% | 8.21 (yes) | 7.62 (yes) | 5.22 (yes) |
+| 5000 | 99.7775% | 0.3577% | 2.6458 | 2.6441 | 99.91% | 8.47 (no) | 7.75 (yes) | 5.48 (yes) |
+| 6144 | 99.9052% | 0.2304% | 2.6480 | 2.6474 | 100.00% | 8.80 (no) | 7.92 (yes) | 5.82 (yes) |
+| 8192 | 99.9763% | 0.1612% | 2.6517 | 2.6514 | 100.00% | 9.40 (no) | 8.22 (yes) | 6.42 (yes) |
+| 12288 | 99.9993% | 0.1372% | 2.6523 | 2.6522 | 100.00% | 10.60 (no) | 8.83 (no) | 7.61 (yes) |
+| 16384 | 100.0000% | 0.0208% | 2.6523 | 2.6522 | 100.00% | 11.79 (no) | 9.43 (no) | 8.81 (no) |
+| 32000 | 100.0000% | 0.0000% | 2.6531 | 2.6531 | 100.00% | 16.35 (no) | 11.75 (no) | 13.37 (no) |
 
 Both ppl columns are over the in-vocabulary targets only, which is why they fall
 as K shrinks. Compare them with each other: renormalizing the softmax over the
@@ -328,8 +490,10 @@ kept ids never hurts the kept tokens. The cost of pruning is the OOV column.
 never be generated, but in greedy decoding the argmax is never a pruned token
 for K >= 6144 (100.00%) and only 0.2% of positions differ at K=4096.
 Prompts must use kept tokens; the host can re-encode or reject. **With K=4096
-every weight can stay int8 and stories15M fits (8.12 MB),** whereas with the
-full vocabulary not even all-int4 fits (8.62 MB). The same check on stories42M
+every weight can stay int8 and stories15M fits (8.21 MB; K up to about 4500 fits),**
+whereas with the full vocabulary not even all-int4 fits (8.76 MB). The size
+columns use the chip's per-row formats with fp32 scale words; `c4` is the
+int4/row classifier (+8% ppl for 15M, table above). The same check on stories42M
 (`vocab_prune.py stories42M --variant w4g64q-c8`) gives the same coverage, and
 at K=8192 ppl 2.4244 pruned versus 2.4265 full with 100% argmax agreement.
 For the streamed models, pruning therefore cuts the classifier's bytes/token
@@ -414,9 +578,12 @@ wikitext-2 test lines and 2,000 C4 docs. Packing follows the authors'
 `eval_utils.get_test_dataset`: each line is tokenized plus EOS, then greedily packed
 into `[BOS, ...]` docs of at most 2048 tokens.
 
-Greedy, "The capital of France is" -> *"Paris. It is the largest city in the
-country and the second largest in Europe. It is also the most populous city in
-the world."* (32 tokens; BitNet-large).
+Greedy decoding from "The capital of France is":
+large *"Paris. It is the largest city in the country and the second largest in
+Europe. It is also the most populous city in the world."*; 3B *"Paris. It is
+the largest city in France and the capital of the country. It is the most
+populous city in"*. The 3B loads in 45 s with the streaming per-tensor loader,
+holding about 3.6 GB: int8 ternary plus an fp32 embedding.
 
 | model | eval | tokens | ppl |
 |---|---|---:|---:|
@@ -425,11 +592,32 @@ the world."* (32 tokens; BitNet-large).
 | large | mean of the two (what the authors' `eval_ppl.py` prints as "Avg PPL") | | **12.78** |
 | large | README "BitNet b1.58 700M (reproduced)" PPL (fp16, full sets) | | 12.78 |
 | large | TinyStories slice (the same 40,960 tokens as section 3) | 40,960 | 14.50 |
-__BITNET_3B_ROWS__
+| 3B | wikitext-2 test, first 8 packed docs | 15,216 | **9.44** |
+| large | the same 8 docs | 15,216 | 12.70 |
+| large | TinyStories slice with BOS prepended to each window | 41,120 | 8.03 |
+| 3B | TinyStories, first 40 windows with BOS prepended | 10,280 | **6.44** |
+| large | the same 40 windows with BOS prepended | 10,280 | 8.32 |
 
 The mean of our two 40-doc subsets equals the README's 12.78 to the printed
 precision. Part of that is luck with the subsets, but it confirms the
-architecture, the quantizer and the stored fp16 RoPE table.
+architecture, the quantizer and the stored fp16 RoPE table. On equal slices 3B
+beats large on both wikitext-2 and TinyStories.
+
+**BOS at position 0 is mandatory (attention sink).** Our TinyStories windows
+start mid-story without BOS, which is fine for the llama2.c models (trained on
+random chunks) but not for these. Per-position loss on 8 windows, without BOS:
+
+| target tokens | n | large ppl | 3B ppl |
+|---|---:|---:|---:|
+| before the first story boundary in the window (no BOS seen yet) | 823 | 40.3 | **323.7** |
+| <= 8 tokens after a mid-window BOS | 88 | 9.6 | 8.9 |
+| the rest (after a BOS) | 1127 | 5.75 | 4.95 |
+| the BOS itself as target | 10 | 2.7e11 | 4.1e7 |
+
+Once a BOS has been seen, 3B is better than large. Before it, 3B is 8x worse.
+Replacing the separators with EOS (their packing) is worse still: large 16.9,
+3B 98 on the same windows. For the board, every context must start with BOS,
+and a sliding or reset KV window must keep BOS at position 0.
 
 Hardware-relevant variants (large, TinyStories slice, 40,960 tokens):
 
@@ -461,15 +649,19 @@ llm/.venv/bin/python llm/models/fetch.py bitnet-3b            # 13.3 GB, optiona
 
 # 1. reference vs run.c (builds llm/models/cache/build/{run,runc_dump} with clang)
 llm/.venv/bin/python llm/models/verify_llama2c.py --models stories260K stories15M stories42M stories110M --steps 256
-llm/.venv/bin/python llm/models/llama2c.py stories15M -i "Once upon a time"     # greedy text
+llm/.venv/bin/python llm/models/test_quant.py                                     # contract self-checks
+llm/.venv/bin/python llm/models/llama2c.py stories15M -i "Once upon a time"       # greedy text (fp32)
+llm/.venv/bin/python llm/models/llama2c.py stories15M --quant w8-kv8-ia --tokens  # golden ids, quantized
 
 # 2. accuracy study (results merge into llm/models/cache/results/<model>.json)
 llm/.venv/bin/python llm/models/eval_ppl.py stories260K stories15M stories42M stories110M
+llm/.venv/bin/python llm/models/eval_ppl.py stories15M --variants w4m-c8 w4m-kv8-ia   # optional MSE rows
 llm/.venv/bin/python llm/models/eval_ppl.py --report
 
 # 3. sizes and vocabulary pruning
 llm/.venv/bin/python llm/models/sizes.py
 llm/.venv/bin/python llm/models/vocab_prune.py stories15M --variant w8
+llm/.venv/bin/python llm/models/vocab_prune.py stories42M --variant w4g64q-c8
 
 # 4. BitNet
 llm/.venv/bin/python llm/models/bitnet.py large --generate "The capital of France is"
@@ -477,10 +669,13 @@ llm/.venv/bin/python llm/models/bitnet.py large --ppl tinystories --ts-windows 1
 llm/.venv/bin/python llm/models/bitnet.py large --ppl wikitext2 --max-seqs 40
 llm/.venv/bin/python llm/models/bitnet.py large --ppl c4 --max-seqs 40
 llm/.venv/bin/python llm/models/bitnet.py large --ppl tinystories --ts-windows 160 --lm-head int8   # also --kv8, --lm-head int4g64, --master-dtype float16
+llm/.venv/bin/python llm/models/bitnet.py large --stats                       # ternary zero fractions / scales
+llm/.venv/bin/python llm/models/bitnet.py 3B --generate "The capital of France is" --steps 24 \
+    --ppl tinystories wikitext2 --ts-windows 40 --max-seqs 8                  # --max-seqs caps every dataset
 ```
 
 Runtimes on the M4 (numpy + Accelerate, shared with other jobs): verify ~2 min;
-eval_ppl ~2 min (260K), ~16 min (15M), ~35 min (42M), __T110__ (110M);
+eval_ppl ~2 min (260K), ~16 min (15M), ~30 min (42M), ~62 min (110M, 19 variants);
 BitNet-large ~25 s load, ~1 s per 256-token window, ~20-35 s per 2048-token doc.
 
 ## 7. Surprises and notes
@@ -500,9 +695,10 @@ BitNet-large ~25 s load, ~1 s per 256-token window, ~20-35 s per 2048-token doc.
    the layers, but the **tied embedding/classifier is the hardest single tensor**.
    Its rows are heavy-tailed: relative error is 0.36 at int4/row versus 0.13 for
    layer matrices, and 0.020 at int8 versus 0.007.
-4. **MSE-optimal clipping hurt int4** on stories15M (+43% vs +37%), though it
-   helped stories260K. Minimizing weight-space error clips the outliers that
-   matter, so the activation-aware objective (GPTQ) is the one to use.
+4. **MSE-optimal clipping is a coin flip**: it hurt int4 on stories15M (+43% vs +37%)
+   and stories42M (+36% vs +16%) but helped 260K and 110M. Minimizing
+   weight-space error clips outliers that sometimes matter; the activation-aware
+   objective (GPTQ) helps every model.
 5. **Post-training ternary is useless** on models not trained for it: ppl 986
    (260K) and 26,159 (15M); the 15M greedy output is "danger danger danger ...".
    Ternary needs QAT models like BitNet.
@@ -515,7 +711,8 @@ BitNet-large ~25 s load, ~1 s per 256-token window, ~20-35 s per 2048-token doc.
    The hardware acceptance test must compare against the *quantized* reference
    (`llama2c.py` with the same `QuantConfig`), not against fp32 run.c.
 8. **Only stories260K fits on the board with the full vocabulary.** stories15M
-   at int4 everywhere is 8.62 MB against 8.39 MB; with vocabulary pruning it fits at int8.
+   at int4 everywhere is 8.76 MB against 8.39 MB (fp32 scale words); with
+   vocabulary pruning it fits at int8.
 9. **BitNet's RoPE table is fp16-rounded**: `rotary_emb.inv_freq` is a persistent
    buffer holding 1/theta^(2j/d) rounded to fp16 (rel. error up to 4e-4), and
    that is what HF loads and what the model was trained with. Use the stored
@@ -535,4 +732,17 @@ BitNet-large ~25 s load, ~1 s per 256-token window, ~20-35 s per 2048-token doc.
     (entropy about 1.58 bits/weight).
 14. The llama2.c "val loss" numbers in its README are on its own split (shard
     0 of `TinyStories_all_data`). On `TinyStories-valid.txt` our fp32 ppl is
-    3.61 (260K, tok512), 2.64 (15M), __PPL42__ (42M), __PPL110__ (110M).
+    3.61 (260K, tok512), 2.64 (15M), 2.30 (42M), 2.08 (110M).
+15. **The 1bitLLM "fp32" checkpoints are fp16 inside.** Every tensor checked in
+    large and 3B round-trips through fp16 exactly, so the downloads are twice
+    the size they need to be, and the fp16 vs fp32 master question is moot.
+16. **The exact integer reference reproduces the published BitNet number**:
+    the mean of the wikitext-2 and C4 subsets (13.97, 11.59) is 12.78, the README's
+    "reproduced" ppl for the 700M model, which is the average the authors'
+    `eval_ppl.py` prints.
+17. **The board image's scales are fp32, the reference's fp16 by default**
+    (section 2): 0.01-0.6% of the integers differ by one step. Use
+    `scale_dtype="float32"` to compare against `llm/ref` bit for bit.
+18. **BitNet needs BOS at position 0** (section 5): without it, 3B's perplexity on
+    the first story fragment of a window is 324 versus 5 after a BOS. The llama2.c models
+    do not care. Any KV-window management on the board must keep BOS.

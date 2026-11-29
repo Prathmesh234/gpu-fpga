@@ -90,12 +90,16 @@ module tllm_top #(
         if (xw_we && xw_addr[1:0] == 2'd3) xb3[xw_addr[10:2]] <= xw_data;
         xr_data <= {xb3[xr_addr], xb2[xr_addr], xb1[xr_addr], xb0[xr_addr]};
     end
-    reg  [127:0] imem [0:1023];
-    wire         im_we; wire [9:0] im_waddr; wire [127:0] im_wdata;
+    // IMEM: 1024 x 128 as four 32-bit lanes (written a lane at a time by host_if)
+    reg  [31:0]  imem0 [0:1023]; reg [31:0] imem1 [0:1023]; reg [31:0] imem2 [0:1023]; reg [31:0] imem3 [0:1023];
+    wire [3:0]   im_we; wire [9:0] im_waddr; wire [31:0] im_wdata;
     wire [9:0]   im_raddr; reg [127:0] im_rdata;
     always @(posedge sclk) begin
-        if (im_we) imem[im_waddr] <= im_wdata;
-        im_rdata <= imem[im_raddr];
+        if (im_we[0]) imem0[im_waddr] <= im_wdata;
+        if (im_we[1]) imem1[im_waddr] <= im_wdata;
+        if (im_we[2]) imem2[im_waddr] <= im_wdata;
+        if (im_we[3]) imem3[im_waddr] <= im_wdata;
+        im_rdata <= {imem3[im_raddr], imem2[im_raddr], imem1[im_raddr], imem0[im_raddr]};
     end
     reg  [15:0] prom [0:1023];
     wire        pr_we; wire [9:0] pr_waddr; wire [15:0] pr_wdata;
@@ -118,12 +122,14 @@ module tllm_top #(
     wire [1:0] m_fmt; wire m_hdr, m_argmax, m_accum, m_ring; wire [31:0] m_xscale, m_rscale; wire [12:0] m_out;
     wire [13:0] m_ncols; wire m_done, m_busy; wire [15:0] m_samp;
     wire m_sd_valid; wire [20:0] m_sd_addr; wire [8:0] m_sd_len; wire m_radv; wire [8:0] m_radv_len;
-    wire [9:0] m_xb_raddr; wire m_sp_we, m_sp_re; wire [12:0] m_sp_waddr, m_sp_raddr; wire [31:0] m_sp_wdata;
+    wire [9:0] m_xb_raddr; wire m_sp_we; wire [12:0] m_sp_waddr; wire [31:0] m_sp_wdata;
     wire d_start; wire [3:0] d_mode; wire [20:0] d_addr; wire [13:0] d_local, d_n; wire [15:0] d_stride;
     wire [1:0] d_fmt; wire [31:0] d_sval; wire [15:0] d_pos; wire d_done, d_busy, d_ring;
     wire d_sd_valid, d_sd_we; wire [20:0] d_sd_addr; wire [8:0] d_sd_len; wire [3:0] d_sd_wbe; wire [31:0] d_sd_wdata;
     wire d_radv; wire [8:0] d_radv_len;
     wire d_sp_we; wire [12:0] d_sp_waddr, d_sp_raddr; wire [31:0] d_sp_wdata; wire [9:0] d_xb_raddr;
+    wire d_aux_v; wire [31:0] d_aux_q, d_aux_scale; wire [12:0] d_aux_idx;
+    wire m_aux_out_v; wire [31:0] m_aux_out_y; wire [12:0] m_aux_out_idx;
 
     // ------------------------------------------------------ weight ring
     wire [20:0] ring_base; wire [4:0] ring_lg; wire ring_reset; wire [31:0] ring_written;
@@ -191,7 +197,8 @@ module tllm_top #(
         .sd_rvalid(sd_rvalid && rd_tag == T_UNIT && u_is_mxu), .sd_rdata(sd_rdata),
         .xb_raddr(m_xb_raddr), .xb_rdata(xr_data),
         .sp_we(m_sp_we), .sp_waddr(m_sp_waddr), .sp_wdata(m_sp_wdata),
-        .sp_re(m_sp_re), .sp_raddr(m_sp_raddr), .sp_rdata(sp_rdata));
+        .aux_v(d_aux_v), .aux_q(d_aux_q), .aux_scale(d_aux_scale), .aux_idx(d_aux_idx),
+        .aux_out_v(m_aux_out_v), .aux_out_y(m_aux_out_y), .aux_out_idx(m_aux_out_idx));
 
     dma u_dma (
         .clk(sclk), .rst(rst), .start(d_start), .mode(d_mode), .addr(d_addr), .local_(d_local), .n(d_n),
@@ -202,7 +209,9 @@ module tllm_top #(
         .sd_len(d_sd_len), .sd_wbe(d_sd_wbe), .sd_rvalid(sd_rvalid && rd_tag == T_UNIT && u_is_dma),
         .sd_rdata(sd_rdata), .sd_wreq(sd_wreq && wr_tag == T_UNIT && u_is_dma), .sd_wdata(d_sd_wdata),
         .sp_we(d_sp_we), .sp_waddr(d_sp_waddr), .sp_wdata(d_sp_wdata), .sp_raddr(d_sp_raddr),
-        .sp_rdata(sp_rdata), .xb_raddr(d_xb_raddr), .xb_rdata(xr_data));
+        .sp_rdata(sp_rdata), .xb_raddr(d_xb_raddr), .xb_rdata(xr_data),
+        .aux_v(d_aux_v), .aux_q(d_aux_q), .aux_scale(d_aux_scale), .aux_idx(d_aux_idx),
+        .aux_out_v(m_aux_out_v), .aux_out_y(m_aux_out_y), .aux_out_idx(m_aux_out_idx));
 
     host_if u_host (
         .clk(sclk), .rst(rst), .rxd(rxd), .rxv(rxv),
@@ -235,7 +244,7 @@ module tllm_top #(
     always @(*) begin
         case (unit)
             2'd1: begin sp_we = v_sp_we; sp_waddr = v_sp_waddr; sp_wdata = v_sp_wdata; sp_raddr = v_sp_raddr; end
-            2'd2: begin sp_we = m_sp_we; sp_waddr = m_sp_waddr; sp_wdata = m_sp_wdata; sp_raddr = m_sp_raddr; end
+            2'd2: begin sp_we = m_sp_we; sp_waddr = m_sp_waddr; sp_wdata = m_sp_wdata; sp_raddr = 13'd0; end
             2'd3: begin sp_we = d_sp_we; sp_waddr = d_sp_waddr; sp_wdata = d_sp_wdata; sp_raddr = d_sp_raddr; end
             default: begin sp_we = 1'b0; sp_waddr = 13'd0; sp_wdata = 32'd0; sp_raddr = 13'd0; end
         endcase

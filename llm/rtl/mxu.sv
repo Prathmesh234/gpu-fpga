@@ -60,9 +60,16 @@ module mxu #(
     output wire        sp_we,
     output wire [12:0] sp_waddr,
     output wire [31:0] sp_wdata,
-    output wire        sp_re,
-    output wire [12:0] sp_raddr,
-    input  wire [31:0] sp_rdata
+
+    // auxiliary use of the post pipeline (DMA DEQ) while the MXU is idle:
+    // y = fmul(itof(aux_q), aux_scale), returned with aux_idx
+    input  wire        aux_v,
+    input  wire [31:0] aux_q,
+    input  wire [31:0] aux_scale,
+    input  wire [12:0] aux_idx,
+    output wire        aux_out_v,
+    output wire [31:0] aux_out_y,
+    output wire [12:0] aux_out_idx
 );
     // ---------------- command registers ----------------
     reg [15:0] c_rows;
@@ -256,20 +263,25 @@ module mxu #(
         end
     end
 
-    // ---------------- post stage ----------------
-    wire        po_v;
+    // ---------------- post stage (shared with the DMA's DEQ) ----------------
+    wire        po_v, po_tag;
     wire [31:0] po_y;
     wire [15:0] po_row;
+    wire        pin_v   = e_v | (aux_v && !busy);
     mxu_post #(.RAW(POST_RAW)) u_post (
-        .clk(clk), .rst(rst || start),
-        .in_v(e_v), .in_acc(e_acc), .in_rs(e_rs), .in_xs(c_xscale), .in_row(e_row),
-        .accum(c_accum), .out_base(c_out),
-        .sp_re(sp_re), .sp_raddr(sp_raddr), .sp_rdata(sp_rdata),
-        .out_v(po_v), .out_y(po_y), .out_row(po_row));
+        .clk(clk), .rst(rst),
+        .in_v(pin_v), .in_acc(e_v ? e_acc : aux_q), .in_rs(e_v ? e_rs : aux_scale),
+        .in_xs(e_v ? c_xscale : 32'h3F800000), .in_row(e_v ? e_row : {3'b000, aux_idx}),
+        .in_tag(!e_v),
+        .out_v(po_v), .out_y(po_y), .out_row(po_row), .out_tag(po_tag));
 
-    assign sp_we    = po_v && !c_argmax;
+    wire        row_v   = po_v && !po_tag;            // an MXU row result
+    assign sp_we    = row_v && !c_argmax;
     assign sp_waddr = c_out + po_row[12:0];
     assign sp_wdata = po_y;
+    assign aux_out_v   = po_v && po_tag;
+    assign aux_out_y   = po_y;
+    assign aux_out_idx = po_row[12:0];
 
     // argmax: order-preserving integer key of an fp32
     wire [31:0] key = po_y[31] ? ~po_y : (po_y | 32'h8000_0000);
@@ -290,7 +302,7 @@ module mxu #(
             mk_word  <= (fmt == 2'd0) ? ((ncols - 14'd1) >> 2) : (fmt == 2'd1) ? ((ncols - 14'd1) >> 3) : ((ncols - 14'd1) >> 4);
             mk_lanes <= ((fmt == 2'd0) ? ((ncols - 14'd1) & 14'd3) : (fmt == 2'd1) ? ((ncols - 14'd1) & 14'd7) : ((ncols - 14'd1) & 14'd15)) + 5'd1;
         end else if (busy) begin
-            if (po_v) begin
+            if (row_v) begin
                 rows_done <= rows_done + 1'b1;
                 if (c_argmax && (rows_done == 0 || key > best_key)) begin
                     best_key <= key; samp <= po_row;

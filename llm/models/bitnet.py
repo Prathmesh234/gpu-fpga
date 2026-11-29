@@ -290,14 +290,20 @@ def ppl_docs(model, docs, label=""):
     return math.exp(nll / count), count
 
 
-def tinystories_windows(n_windows=40, window=256):
+def tinystories_windows(n_windows=40, window=256, bos=False):
     """Windows of the same TinyStories token stream eval_ppl.py uses (llama2
-    tokenizer = this model's tokenizer.model, so ids < 32000 coincide)."""
+    tokenizer = this model's tokenizer.model, so ids < 32000 coincide).
+
+    The windows start mid-story without BOS, which the llama2.c models are
+    trained for (random chunks) but the 1bitLLM models are not: they use BOS at
+    position 0 as an attention sink and lose badly without it (3B much more than
+    large). bos=True prepends BOS to each window (one extra predicted token)."""
     import eval_ppl
     assert n_windows * window + 1 <= 160 * 256 + 1
     _, tok = llama2c.load("stories15M")
     s = eval_ppl.token_stream(tok, 160 * 256 + 1, "tok32000")   # shared cache file
-    return [s[i * window:i * window + window + 1].tolist() for i in range(n_windows)]
+    pre = [BOS] if bos else []
+    return [pre + s[i * window:i * window + window + 1].tolist() for i in range(n_windows)]
 
 
 def main():
@@ -309,14 +315,17 @@ def main():
     ap.add_argument("--seqlen", type=int, default=2048, help="packing length (wikitext2/c4)")
     ap.add_argument("--max-seqs", type=int, default=None, help="evaluate only the first N docs")
     ap.add_argument("--ts-windows", type=int, default=40, help="TinyStories 256-token windows")
+    ap.add_argument("--ts-bos", action="store_true", help="prepend BOS to each TinyStories window")
     ap.add_argument("--master-dtype", choices=["float32", "float16"], default="float32")
-    ap.add_argument("--lm-head", choices=["fp32", "int8", "int4g64"], default="fp32")
+    ap.add_argument("--lm-head", choices=["fp32", "int8", "int4", "int4g64"], default="fp32",
+                    help="classifier format (int8/int4 per row, as on the chip; int4g64 groups)")
     ap.add_argument("--kv8", action="store_true", help="int8 KV cache")
     ap.add_argument("--stats", action="store_true", help="print ternary zero fractions / scales")
     ap.add_argument("--json", help="append results to this JSON-lines file")
     args = ap.parse_args()
 
-    head = {"fp32": None, "int8": WeightQuant("int8"), "int4g64": WeightQuant("int4", 64)}[args.lm_head]
+    head = {"fp32": None, "int8": WeightQuant("int8"), "int4": WeightQuant("int4"),
+            "int4g64": WeightQuant("int4", 64)}[args.lm_head]
     t0 = time.time()
     model = Bitnet(args.model, args.master_dtype, head, kv_bits=8 if args.kv8 else None)
     print(f"loaded {model.name} in {time.time() - t0:.0f} s: {model.cfg}", file=sys.stderr)
@@ -329,7 +338,7 @@ def main():
     results = {}
     for ds in args.ppl:
         if ds == "tinystories":
-            docs = tinystories_windows(args.ts_windows)
+            docs = tinystories_windows(args.ts_windows, bos=args.ts_bos)
         else:
             lines = wikitext2_lines() if ds == "wikitext2" else c4_lines()
             docs = pack_lines(lines, sp, args.seqlen, args.max_seqs)
@@ -342,7 +351,8 @@ def main():
         with open(args.json, "a") as f:
             f.write(json.dumps(dict(model=model.name, master=args.master_dtype,
                                     lm_head=args.lm_head, kv8=args.kv8, seqlen=args.seqlen,
-                                    max_seqs=args.max_seqs, results=results)) + "\n")
+                                    max_seqs=args.max_seqs, ts_bos=args.ts_bos,
+                                    results=results)) + "\n")
 
 
 if __name__ == "__main__":

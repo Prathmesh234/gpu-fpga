@@ -12,8 +12,12 @@ Counting rules (match the FPGA plan):
   * fits = storage <= 8 MiB (the Tang Nano 20K's 64 Mbit SDRAM).
   * stream s/token = bytes/token / 0.78 MB/s (the measured host link).
   * packing: int8 1 B, int4 0.5 B, ternary 2 bits (4 per byte; 5-trits-per-byte
-    base-3 packing at 1.6 bits is shown separately); scales and norms fp16.
+    base-3 packing at 1.6 bits is shown separately); norms fp16; scales fp32,
+    one 4-byte word per row / tensor / KV (position, head) as in the chip's
+    image format (llm/ref/compile_llama.py); --fp16-scales for 2-byte scales.
 Shapes come from the checkpoint headers / config.json, so no weights are needed.
+
+    llm/.venv/bin/python llm/models/sizes.py [--fp16-scales]
 """
 import json
 import os
@@ -26,7 +30,7 @@ CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
 SDRAM = 8 * 1024 * 1024
 LINK = 0.78e6
 KV_LEN = 256
-SCALE_B = 2           # fp16 scales
+SCALE_B = 2 if "--fp16-scales" in sys.argv else 4   # fp32 scale words (chip format)
 NORM_B = 2            # fp16 norm weights
 
 
@@ -116,7 +120,7 @@ LLAMA_VARIANTS = {   # name -> (layer format, classifier/embedding format); name
 BITNET_VARIANTS = {
     "ternary + fp16 head": (Fmt("ternary"), Fmt("fp16")),
     "ternary + int8 head": (Fmt("ternary"), I8),
-    "ternary + int4/g64 head": (Fmt("ternary"), Fmt("int4", 64)),
+    "ternary + int4/row head (chip)": (Fmt("ternary"), I4),
 }
 
 
@@ -161,7 +165,8 @@ def main():
         tot = s.layer_params + s.cls_params
         print(f"| {s.name} | {s.n_layers} x {s.dim} | {s.layer_params:,} | {s.cls_params:,} "
               f"({s.vocab} x {s.dim}) | {100 * s.cls_params / tot:.0f}% |")
-    print(f"\n### llama2.c models: bytes/token and 8 MiB fit (int8 KV cache, {KV_LEN} positions)\n")
+    print(f"\n### llama2.c models: bytes/token and 8 MiB fit (int8 KV cache, {KV_LEN} positions,"
+          f" {'fp16' if SCALE_B == 2 else 'fp32'} scales)\n")
     print("| model | variant | layers MB | classifier MB | **bytes/token MB** | KV MB | storage MB | fits 8 MiB | stream s/tok |")
     print("|---|---|---:|---:|---:|---:|---:|:-:|---:|")
     for s in llama:

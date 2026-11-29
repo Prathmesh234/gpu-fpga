@@ -31,9 +31,9 @@ module host_if (
     output reg  [15:0] run_ngen,
     input  wire [127:0] stats,
 
-    output reg         im_we,
+    output reg  [3:0]  im_we,            // lane write enables (32-bit lanes of an instruction)
     output reg  [9:0]  im_waddr,
-    output reg  [127:0] im_wdata,
+    output reg  [31:0] im_wdata,
     output reg         pr_we,
     output reg  [9:0]  pr_waddr,
     output reg  [15:0] pr_wdata,
@@ -62,13 +62,14 @@ module host_if (
     reg [7:0]   hcmd;
     reg [2:0]   hai, nargs;
     reg [47:0]  hargs;
-    reg [127:0] acc;
+    reg [31:0]  acc;
     reg [3:0]   bi;
     reg [23:0]  left;
     reg         tmode;                   // 'T': 0 raw words, 1 base-3 ternary
 
     // ---- replies (raw bytes) ----
-    reg [127:0] rep;
+    reg [63:0]  rep;
+    reg         stats_pend;
     reg [4:0]   rep_n;
     // ---- 16-bit messages: tokens + credits ----
     reg  [15:0] mq_d; reg mq_v; wire [15:0] mq_q; wire mq_qv; reg mq_pop;
@@ -114,10 +115,10 @@ module host_if (
     wire       reading = (hs == H_SUM) || (hs == H_RD) || (hs == H_RDWAIT);
 
     always @(posedge clk) begin
-        tx_v <= 1'b0; wf_v <= 1'b0; im_we <= 1'b0; pr_we <= 1'b0; run_start <= 1'b0;
+        tx_v <= 1'b0; wf_v <= 1'b0; im_we <= 4'd0; pr_we <= 1'b0; run_start <= 1'b0;
         mq_v <= 1'b0; mq_pop <= 1'b0; tb_v <= 1'b0; ring_reset <= 1'b0;
         if (rst) begin
-            hs <= H_CMD; rep_n <= 0; msg_hi_pend <= 1'b0; cr_pend <= 1'b0; sd_valid <= 1'b0;
+            hs <= H_CMD; rep_n <= 0; msg_hi_pend <= 1'b0; cr_pend <= 1'b0; sd_valid <= 1'b0; stats_pend <= 1'b0;
             w_left <= 0; w_issued <= 1'b0; ring_written <= 0; ring_base <= 21'd0; ring_lg <= 5'd8;
             w_reserved <= 11'd0;
         end else begin
@@ -134,6 +135,8 @@ module host_if (
                 tx_d <= mq_q[7:0]; tx_v <= 1'b1; msg_hi <= mq_q[15:8]; msg_hi_pend <= 1'b1; mq_pop <= 1'b1;
             end else if (rep_n != 0 && tx_room) begin
                 tx_d <= rep[7:0]; tx_v <= 1'b1; rep <= rep >> 8; rep_n <= rep_n - 1'b1;
+            end else if (rep_n == 0 && stats_pend) begin
+                rep <= stats[127:64]; rep_n <= 5'd8; stats_pend <= 1'b0;   // second half of 'S'
             end
             // ---------------- SDRAM: write bursts (W, T) and C/R reads ----------------
             if (sd_valid && sd_ready) begin
@@ -166,8 +169,8 @@ module host_if (
                 H_CMD: if (rxv) begin
                     hcmd <= rxd; hai <= 0; bi <= 0; acc <= 0;
                     case (rxd)
-                        "E": begin rep <= {120'd0, 8'h65}; rep_n <= 5'd1; end
-                        "S": begin rep <= stats; rep_n <= 5'd16; end
+                        "E": begin rep <= {56'd0, 8'h65}; rep_n <= 5'd1; end
+                        "S": begin rep <= stats[63:0]; rep_n <= 5'd8; stats_pend <= 1'b1; end
                         "W", "C", "R": begin nargs <= 3'd6; hs <= H_ARGS; end
                         "T", "Q", "G": begin nargs <= 3'd4; hs <= H_ARGS; end
                         "I": begin nargs <= 3'd2; hs <= H_ARGS; end
@@ -194,18 +197,19 @@ module host_if (
                                 hs <= (hcmd == "C") ? H_WDRAIN : H_RD;
                             end
                             "T": begin
-                                // mode[1] n[3] (n = ring words; base-3 needs n % 5 == 0)
+                                // mode[1] n[3]: mode 0 n = ring words (4n bytes follow);
+                                // mode 1 n = 16-byte base-3 groups (5n ring words)
                                 tmode  <= hargs[24];
                                 w_ring <= 1'b1;
-                                w_left <= {rxd, hargs[47:32]};
-                                left   <= hargs[24] ? ({rxd, hargs[47:32]} / 24'd5) * 24'd16 : {rxd, hargs[47:32]};
+                                w_left <= hargs[24] ? ({rxd, hargs[47:32]} << 2) + {rxd, hargs[47:32]} : {rxd, hargs[47:32]};
+                                left   <= hargs[24] ? ({rxd, hargs[47:32]} << 4) : {rxd, hargs[47:32]};
                                 hs     <= ({rxd, hargs[47:32]} == 0) ? H_CMD : H_TDATA;
                             end
                             "Q": begin
                                 // base[3] (word address, 256-aligned) lg[1]: ring = 2^lg words
                                 ring_base <= hargs[44:24]; ring_lg <= rxd[4:0];
                                 ring_written <= 0; ring_reset <= 1'b1;
-                                rep <= {120'd0, 8'h71}; rep_n <= 5'd1;          // 'q'
+                                rep <= {56'd0, 8'h71}; rep_n <= 5'd1;           // 'q'
                                 hs <= H_CMD;
                             end
                             "I": begin
@@ -223,10 +227,10 @@ module host_if (
                     end
                 end
                 H_WDATA: if (rxv) begin
-                    acc <= {rxd, acc[127:8]};
+                    acc <= {rxd, acc[31:8]};
                     bi <= bi + 1'b1;
                     if (bi[1:0] == 2'd3) begin
-                        wf_d <= {rxd, acc[127:104]}; wf_v <= 1'b1;
+                        wf_d <= {rxd, acc[31:8]}; wf_v <= 1'b1;
                         left <= left - 1'b1;
                         if (left == 1) hs <= H_CMD;
                     end
@@ -238,29 +242,33 @@ module host_if (
                         left <= left - 1'b1;
                         if (left == 1) hs <= H_CMD;
                     end else begin
-                        acc <= {rxd, acc[127:8]};
+                        acc <= {rxd, acc[31:8]};
                         bi <= bi + 1'b1;
                         if (bi[1:0] == 2'd3) begin
-                            wf_d <= {rxd, acc[127:104]}; wf_v <= 1'b1;
+                            wf_d <= {rxd, acc[31:8]}; wf_v <= 1'b1;
                             left <= left - 1'b1;
                             if (left == 1) hs <= H_CMD;
                         end
                     end
                 end
+                // instruction bytes, little endian: 4 lanes of 32 bits
                 H_IMEM: if (rxv) begin
-                    acc <= {rxd, acc[127:8]};
+                    acc <= {rxd, acc[31:8]};
                     bi <= bi + 1'b1;
+                    if (bi[1:0] == 2'd3) begin
+                        im_we <= 4'b0001 << bi[3:2]; im_wdata <= {rxd, acc[31:8]};
+                        if (bi[3:2] == 2'd0) im_waddr <= im_waddr + 1'b1;
+                    end
                     if (bi == 4'd15) begin
-                        im_we <= 1'b1; im_waddr <= im_waddr + 1'b1; im_wdata <= {rxd, acc[127:8]};
                         left <= left - 1'b1;
                         if (left == 1) hs <= H_CMD;
                     end
                 end
                 H_PROMPT: if (rxv) begin
-                    acc <= {rxd, acc[127:8]};
+                    acc <= {rxd, acc[31:8]};
                     bi <= bi + 1'b1;
                     if (bi[0]) begin
-                        pr_we <= 1'b1; pr_waddr <= pr_waddr + 1'b1; pr_wdata <= {rxd, acc[127:120]};
+                        pr_we <= 1'b1; pr_waddr <= pr_waddr + 1'b1; pr_wdata <= {rxd, acc[31:24]};
                         left <= left - 1'b1;
                         if (left == 1) hs <= H_WDRAIN;
                     end
@@ -275,7 +283,7 @@ module host_if (
                         h_sum <= h_sum + sd_rdata; h_xor <= h_xor ^ sd_rdata;
                         r_get <= r_get - 1'b1;
                         if (r_get == 1) begin
-                            rep <= {64'd0, h_xor ^ sd_rdata, h_sum + sd_rdata}; rep_n <= 5'd8; hs <= H_CMD;
+                            rep <= {h_xor ^ sd_rdata, h_sum + sd_rdata}; rep_n <= 5'd8; hs <= H_CMD;
                         end
                     end
                     if (r_issue != 0 && !sd_valid) begin
@@ -290,7 +298,7 @@ module host_if (
                         r_addr <= r_addr + 1'b1; hs <= H_RDWAIT;
                     end
                 H_RDWAIT: if (sd_rvalid) begin
-                    rep <= {96'd0, sd_rdata}; rep_n <= 5'd4; r_get <= r_get - 1'b1; hs <= H_RD;
+                    rep <= {32'd0, sd_rdata}; rep_n <= 5'd4; r_get <= r_get - 1'b1; hs <= H_RD;
                 end
                 default: hs <= H_CMD;
             endcase

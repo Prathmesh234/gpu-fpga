@@ -269,7 +269,8 @@ def compile_model(cfg, w, fmt=isa.FMT_I8, cls_fmt=isa.FMT_I8, max_seq=None):
           hdr=0, scale=4, xbase=XP // 16, out=OUT, head_h=1)
         # output projection, accumulated into the residual
         quant(OUT, dim, X0)
-        matvec(e["wo"], dim, e["wo_nw"], fmt, X, accum=1)
+        matvec(e["wo"], dim, e["wo_nw"], fmt, XB)                  # XB is free once OUT is quantized
+        vec("ADD", X, X, dim, b=XB)                                  # residual (VPU, not MXU accumulate)
         # FFN
         rmsnorm(X, XB, e["rms_ffn"], dim)
         quant(XB, dim, X0)
@@ -277,7 +278,8 @@ def compile_model(cfg, w, fmt=isa.FMT_I8, cls_fmt=isa.FMT_I8, max_seq=None):
         matvec(e["w3"], hidden, e["w3_nw"], fmt, H3)
         vec("SILUMUL", H1, H1, hidden, b=H3)
         quant(H1, hidden, X0)
-        matvec(e["w2"], dim, e["w2_nw"], fmt, X, accum=1)
+        matvec(e["w2"], dim, e["w2_nw"], fmt, XB)
+        vec("ADD", X, X, dim, b=XB)
     rmsnorm(X, XB, rms_final, dim, skip=1)
     quant(XB, dim, X0, skip=1)
     matvec(cls, vocab, cls_nw, cls_fmt, 0, argmax=1, skip=1)

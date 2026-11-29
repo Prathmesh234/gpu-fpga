@@ -53,7 +53,16 @@ module dma (
     input  wire [31:0] sp_rdata,
 
     output wire [9:0]  xb_raddr,
-    input  wire [127:0] xb_rdata
+    input  wire [127:0] xb_rdata,
+
+    // DEQ runs on the MXU's post pipeline (mxu.aux_*)
+    output reg         aux_v,
+    output reg  [31:0] aux_q,
+    output reg  [31:0] aux_scale,
+    output reg  [12:0] aux_idx,
+    input  wire        aux_out_v,
+    input  wire [31:0] aux_out_y,
+    input  wire [12:0] aux_out_idx
 );
     localparam LOAD = 4'd0, STORE = 4'd1, DEQ = 4'd2, XROW = 4'd3, SCATTER = 4'd4, SREG = 4'd5;
 
@@ -82,26 +91,10 @@ module dma (
     reg        wait1;      // the cycle right after our write was accepted
     reg [8:0]  inflight;
 
-    // ---- DEQ expansion pipeline: itof -> fmul(scale) -> scratch ----
-    reg        dq_v;
-    reg [31:0] dq_i;
-    reg [12:0] dq_a;
-    wire [31:0] dq_f, dq_y;
-    localparam integer LI = `FP_ITOF_LAT, LM = `FP_MUL_LAT;
-    fp32_itof_p u_itof (.clk(clk), .a(dq_i), .y(dq_f));
-    fp32_mul_p  u_mul  (.clk(clk), .a(dq_f), .b(sv), .y(dq_y));
-    reg [12:0] dqa_d [0:LI+LM-1];
-    reg        dqv_d [0:LI+LM-1];
+    // ---- DEQ: elements go through the MXU post pipeline, results come back ----
+    reg [5:0] aux_inflight;
+    wire pipe_busy = aux_v || (aux_inflight != 0);
     integer i;
-    always @(posedge clk) begin
-        dqa_d[0] <= dq_a; dqv_d[0] <= dq_v && !rst;
-        for (i = 1; i < LI+LM; i = i + 1) begin dqa_d[i] <= dqa_d[i-1]; dqv_d[i] <= dqv_d[i-1] && !rst; end
-    end
-    reg pipe_busy;
-    always @(*) begin
-        pipe_busy = dq_v;
-        for (i = 0; i < LI+LM; i = i + 1) pipe_busy = pipe_busy | dqv_d[i];
-    end
     reg [31:0] wbuf;       // DEQ: current packed word
     wire [7:0]  b8 = wbuf[8*lane[1:0] +: 8];
 
@@ -112,14 +105,15 @@ module dma (
     always @(posedge clk) begin
         done <= 1'b0;
         sp_we <= 1'b0;
-        dq_v <= 1'b0;
         ring_adv <= 1'b0;
         wait1 <= 1'b0;
         if (sd_valid && sd_ready) begin sd_valid <= 1'b0; wait1 <= 1'b1; end
-        // DEQ results land in scratch
-        if (dqv_d[LI+LM-1]) begin sp_we <= 1'b1; sp_waddr <= dqa_d[LI+LM-1]; sp_wdata <= dq_y; end
+        // DEQ results come back from the MXU post pipeline and land in scratch
+        aux_v <= 1'b0;
+        if (aux_out_v) begin sp_we <= 1'b1; sp_waddr <= aux_out_idx; sp_wdata <= aux_out_y; end
+        aux_inflight <= aux_inflight + {5'd0, aux_v} - {5'd0, aux_out_v};
         if (rst) begin
-            st <= S_IDLE; busy <= 1'b0; sd_valid <= 1'b0;
+            st <= S_IDLE; busy <= 1'b0; sd_valid <= 1'b0; aux_inflight <= 6'd0;
         end else case (st)
             S_IDLE: if (start) begin
                 busy <= 1'b1; m <= mode; a <= addr; loc <= local_; left <= n; cnt <= 0;
@@ -199,12 +193,13 @@ module dma (
                 end
             end
             S_DEQX: begin
-                dq_v <= 1'b1;
-                dq_a <= loc[12:0];
-                if (f == 2'd0) dq_i <= {{24{b8[7]}}, b8};
+                aux_v <= 1'b1;
+                aux_idx <= loc[12:0];
+                aux_scale <= sv;
+                if (f == 2'd0) aux_q <= {{24{b8[7]}}, b8};
                 else begin
                     // I4: nibble index = cnt within word (0..7)
-                    dq_i <= {{28{wbuf[4*cnt[2:0]+3]}}, wbuf[4*cnt[2:0] +: 4]};
+                    aux_q <= {{28{wbuf[4*cnt[2:0]+3]}}, wbuf[4*cnt[2:0] +: 4]};
                 end
                 lane <= lane + 1'b1;
                 loc <= loc + 1'b1; cnt <= cnt + 1'b1; left <= left - 1'b1;
