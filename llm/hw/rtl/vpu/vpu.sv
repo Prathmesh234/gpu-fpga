@@ -1,6 +1,7 @@
 `default_nettype none
 // ============================================================================
-// TLLM VPU: fp32 vector unit over SCRATCH (docs/architecture.md "VPU commands").
+// TLLM VPU: fp32 vector unit over SCRATCH (commands: docs/isa.md; exact
+// arithmetic and microarchitecture: docs/vpu.md).
 // Bit-exact model: llm/tllm/iss/vpu.py (numerics: llm/tllm/arith/fp32.py).
 //
 // Datapath: one fp32_add (latency 7), one fp32_mul (5; also forms

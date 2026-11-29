@@ -1,90 +1,85 @@
-# TLLM — LLM inference on a Tang Nano 20K
+# TLLM - a 3B-parameter LLM on a $30 FPGA
 
-**BitNet b1.58 3B on a $30 FPGA: 137 s per token, bit-exact.**
-"The capital of France is Paris. It is the largest city in France and the
-second largest city in Europe. It is the" - 20 tokens in 5 weight passes.
-The 3.3B-parameter model's weights live in the host Mac's RAM and stream over
-USB every pass (704 MB at 1.29 MB/s); the FPGA does all the math, verifying
-up to 7 drafts per pass that a small model on the host proposes.
+TLLM is an LLM inference chip, designed from scratch in SystemVerilog, for the
+Sipeed Tang Nano 20K (Gowin GW2AR-18C: 20k LUTs, 46 block RAMs, 8 MB SDRAM).
+It runs **BitNet b1.58 3B** - 3.3 billion parameters - at **137 s per token**,
+bit-exact against its reference model:
 
-A purpose-built LLM accelerator for the Tang Nano 20K (Gowin GW2AR-18C: 20k
-LUT, 46 block RAMs, 8 MB in-package SDRAM), with the host Mac as the memory
-for models that do not fit on the board. Goal: run a 3B-parameter model
-(BitNet b1.58 3B) as fast as the hardware allows, getting there by
-iterating on smaller models.
+> The capital of France is **Paris. It is the largest city in France and the
+> second largest city in Europe. It is the**
 
-## Measured hardware limits
+20 tokens in 5 weight passes on the board (docs/results.md). Smaller models
+run entirely on the chip: llama2.c stories260K at 406 tokens/s, stories15M at
+24 tokens/s.
 
-| what | measured | doc |
-|------|----------|-----|
-| host -> FPGA link | **1290 KB/s** (the bridge's real 12.9 Mbaud, libusb; lossless over 300 MB) | docs/link.md |
-| FPGA -> host link | ~54 KB/s (throttled; tokens and credits only), RTT 1-6 ms | docs/link.md |
-| SDRAM streaming | **278 MB/s** read, 276 MB/s write at 72 MHz, all 8 MB clean | docs/sdram.md |
+## How it works
 
-Every design decision follows from two numbers: a model resident in SDRAM is
-bound by bytes-per-token / 278 MB/s, a model streamed from host RAM by
-bytes-per-weight-pass / 1.29 MB/s - and a weight pass can serve up to 8
-positions (prompt prefill, speculative drafts).
+- **The FPGA does all the math.** A controller with three units - an MXU
+  (int8 x int8/int4/ternary matrix-vector products at one weight word per
+  clock), an fp32 VPU (norms, RoPE, softmax, SwiGLU) and a DMA - executes a
+  compiled program for the whole forward pass, including the classifier's
+  argmax, and feeds each token back to itself (docs/architecture.md).
+- **The Mac's RAM holds what does not fit.** A model larger than the 8 MB
+  SDRAM is streamed over USB every weight pass: 646 MB of ternary weights
+  base-3 packed (1.6 bits/weight) plus the classifier, into a ring buffer in
+  SDRAM, with credit-based flow control (docs/streaming.md). The link was
+  pushed to 1.29 MB/s by measuring what the USB bridge really sends
+  (docs/ablations/link_rates.md).
+- **Each pass serves up to 8 positions.** A pass costs 549 s of link time
+  however much the chip computes with it, so the prompt is prefilled in one
+  pass, and in generation a small model on the Mac (BitNet-xl) drafts up to 7
+  tokens that the chip verifies together, keeping the ones its own 3B agrees
+  with - the output is exactly greedy decoding (docs/speculative.md).
+- **Everything is verified against a bit-exact simulator.** `tllm/iss/`
+  models the chip instruction by instruction; RTL simulation and the board must
+  reproduce its tokens exactly (docs/verification.md).
 
-## Architecture (docs/arch.md)
+## Repository
 
-Controller + three units sharing an 8K-word fp32 scratchpad:
+| folder | contents | README |
+|--------|----------|--------|
+| `hw/` | the chip's RTL (`hw/rtl/`), bring-up designs, constraints, RTL testbenches, build script | [hw/README.md](hw/README.md), [hw/sim/README.md](hw/sim/README.md), [hw/bringup/README.md](hw/bringup/README.md) |
+| `tllm/` | Python package: ISA, bit-exact simulator, compilers, host runtime, float reference models | [tllm/README.md](tllm/README.md) |
+| `scripts/` | command-line tools: run models on the board, reference runs, board tests, bring-up probes | [scripts/README.md](scripts/README.md) |
+| `studies/` | ablations behind the design decisions | [studies/README.md](studies/README.md) |
+| `tests/` | Python unit tests | [tests/README.md](tests/README.md) |
+| `docs/` | architecture, ISA, protocol, verification, results, and one page per ablation | [docs/README.md](docs/README.md) |
+| `Makefile` | `make help`: tests, bitstream, flash, board tests | |
 
-- **MXU** — streams a weight matrix from SDRAM at one 32-bit word per clock:
-  4 int8, 8 int4 or 16 ternary MACs per cycle against an int8 activation
-  vector, exact int32 accumulation, fp32 per-row scale, optional
-  accumulate-into-residual and argmax (greedy sampling fused into the lm_head).
-- **VPU** — fp32 vector unit: elementwise ops, reductions, exp / silu /
-  rsqrt / reciprocal, int8 quantization into the MXU input buffer.
-- **DMA** — SDRAM <-> scratch, embedding-row dequantization, KV-cache writes
-  (K rows with scale headers, V transposed so attention is two matvecs).
-- **Controller** — 128-bit instructions, position/token/head-relative
-  addressing, a head loop, prompt feeding and token output.
+## Setup
 
-The whole forward pass runs on the FPGA. The host sends the prompt and
-receives token ids.
+```sh
+cd llm
+python3 -m venv .venv
+.venv/bin/pip install -e ".[studies,dev]"       # numpy, pyusb, sentencepiece, safetensors, ...
+brew install icarus-verilog libusb             # RTL simulation, USB access (macOS)
+# OSS CAD suite (yosys, nextpnr-himbaechel, gowin_pack, openFPGALoader) in ~/Tools/oss-cad-suite
+.venv/bin/python -m tllm.models.fetch tinyllamas tokenizer bitnet-meta bitnet-large bitnet-xl bitnet-3b
+```
 
-## Software
+Downloads go to `cache/` and builds to `build/` (both untracked). On macOS
+with Python 3.13+, `pip install -e .` can silently fail to make `tllm`
+importable if site-packages' `.pth` files carry the hidden flag (`ls -lO`);
+the Makefile sets `PYTHONPATH` so make targets work regardless, and
+`export PYTHONPATH=$PWD` does the same for scripts.
 
-- `ref/compile_llama.py` — llama2.c checkpoint -> SDRAM image + program
-- `ref/compile_bitnet.py` — BitNet b1.58 -> streamed program (ternary base-3
-  stream, prefill/speculative batches, int4/int8 split classifier)
-- `ref/tllm_ref.py` — instruction-level system reference (the spec the RTL is
-  checked against); `ref/run_bitnet_ref.py` reproduces a board run exactly
-- `host/tllm.py` — upload, run, stream tokens from the board (resident models)
-- `host/tllm_stream.py` — streamed models: weights from host RAM every pass,
-  `--spec` (prompt-lookup drafts) or `--draft xl` (a small host model proposes,
-  the FPGA's model decides every token)
-- `host/baudmeter.py` + `rtl/baudmeter_top.sv` — measure the bridge's real rates
-- `models/` — float references and studies: classifier format
-  (`head_eval.py`), draft models (`draft_eval.py`), quantization (llama2.c, BitNet)
+## Quick start
 
-## Iterations (see docs/results.md for the board runs)
+```sh
+make test-quick                       # Python tests + RTL unit tests (~2 min)
+make test                             # + full-chip RTL simulations (~1 h)
+make bitstream && make flash          # build and load the chip
+make board-test                       # bit-exact checks on the board
 
-| step | model | where weights live | status |
-|------|-------|--------------------|--------|
-| 0 | link + SDRAM bring-up | — | on board: 784 KB/s link, 8 MB SDRAM clean |
-| 1 | stories260K (int8) | SDRAM | **on board: 40/40 tokens bit-exact, 406 tok/s** |
-| 2 | stories15M (int4, 128 ctx) | SDRAM | **on board: 100/100 bit-exact, 24 tok/s** |
-| 3 | BitNet b1.58 large (0.7B) | host RAM, streamed | **on board: generated tokens = bit-exact reference; 206 s/token (link-bound)** |
-| 3b | prefill (prompt positions share one weight pass) | — | **on board: BitNet-large 6-token prompt in 206 s instead of 1078 s** |
-| 5 | speculative verification (drafts checked in one pass) | — | **on board, bit-exact: 2.4-2.8x fewer passes with good drafts; BitNet-large 11 tokens in 9 passes with prompt lookup** |
-| 6 | 12.9 Mbaud link (bridge rates measured) | — | **on board: 1290 KB/s; BitNet-large 125 s per pass (was 206 s), bit-exact** |
-| 7 | classifier: GPTQ int4 + int8 rows for the 4096 most frequent ids | — | 3B: +0.56% ppl, 96.3% argmax = fp32 (was +1.23%, 92.2%) for +0.9% bytes; RTL-verified |
-| 8 | drafts in the prompt-finishing run; host draft model (BitNet-xl) | — | RTL-verified; xl drafts predict 3.6-4.0 3B tokens per pass at kmax 8 |
-| 4 | **BitNet b1.58 3B** | host RAM, streamed | on board: "The capital of France is Paris"; prompt in one 889 s pass, ~890 s/token (link-bound) |
-| 9 | **BitNet b1.58 3B, all of the above** | host RAM, streamed | **on board: 20 tokens in 5 passes, 137 s/token (6.5x), 20/20 = bit-exact reference** |
+.venv/bin/python scripts/run_resident.py cache/tinyllamas/stories260K/stories260K.bin \
+    cache/tinyllamas/stories260K/tok512.bin "Once upon a time" 40 --check --vpu-ref
+.venv/bin/python scripts/run_streamed.py 3B "The capital of France is" 20 --kmax 8 --seq 32 \
+    --chunk 576 --ochunk 800 --draft xl --cls gptq-mse --cls-split 4096
+```
 
-Open items: a weight store faster than USB (a microSD card in the board's
-empty slot, SD 4-bit mode ~20 MB/s, would be ~15x the link); a longer 3B
-context than 32 tokens (the int8 KV cache fills the SDRAM); 72 MHz for the
-resident models (post-route STA passes but the board computes wrong at 72 MHz
-- DSP paths are untimed by nextpnr; runs at 54 MHz); stories15M int8 with a
-pruned vocabulary (+0.45% ppl instead of +37%).
+## Status and open items
 
-## Verification ladder
-
-1. unit tests: `sim/tb_mxu.sv` (+ `gen_mxu_test.py`), `sim/tb_fifo.sv`, `sim/tb_tern.sv`, VPU/fp32 suites (`docs/vpu.md`)
-2. full chip, resident model: `sim/gen_sys_test.py` + `sim/tb_tllm.sv`
-3. full chip, streamed model: `sim/gen_ring_test.py` + `sim/tb_ring.sv`
-4. instruction-level traces RTL vs reference: `sim/ring_trace_ref.py`, `sim/diff_trace.py`
+Measured on the board: docs/results.md. Open: a faster weight store than USB
+(a microSD card in the board's empty slot would be ~15x the link), a 3B
+context longer than 32 tokens (the int8 KV cache fills the SDRAM), 72 MHz for
+the resident models (docs/performance.md).

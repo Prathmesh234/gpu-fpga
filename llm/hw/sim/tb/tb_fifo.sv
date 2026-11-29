@@ -1,3 +1,6 @@
+// Unit test of hw/rtl/memory/fifo_fwft.sv: 20,000 cycles of random valid/ready
+// (data must come out in order), then both sides held high for 2000 cycles
+// (the FIFO must move one word per clock). Run: make sim-fifo.
 `timescale 1ns/1ps
 module tb;
   reg clk = 0; always #5 clk = ~clk;

@@ -1,0 +1,41 @@
+# hw/sim - RTL simulation
+
+Every test compares the RTL with a Python model, never with hand-written
+expectations: the unit tests against `tllm/iss/` models of each block, the
+full-chip tests against the instruction-set simulator running the same
+program. Run them from `llm/` through the Makefile (logs in `build/sim/`):
+
+```sh
+make rtl-units      # ~2 min
+make rtl-system     # ~40 min (full-chip simulations are slow)
+make sim-spec       # any single test
+```
+
+| make target | testbench | vectors from | checks |
+|-------------|-----------|--------------|--------|
+| `sim-fifo` | `tb/tb_fifo.sv` | (self-checking) | FWFT FIFO under random valid/ready, then full rate |
+| `sim-tern` | `tb/tb_tern.sv` | `vectors/gen_tern_test.py` | base-3 bytes -> ternary words |
+| `sim-mxu`, `sim-mxu-fp` | `tb/tb_mxu.sv` | `vectors/gen_mxu_test.py` | MXU: random matrices, all formats, strides, column masks; raw int32 sums and the fp32 post stage |
+| `sim-fp32` | `tb/tb_fp32.sv` | `test_fp32.py` (runs iverilog itself) | add, mul, itof, ftoi8, exp, recip, rsqrt vs `tllm/arith/fp32.py` |
+| `sim-vpu` | `tb/tb_vpu.sv` | `test_vpu.py` (runs iverilog itself) | random VPU command streams vs `tllm/iss/vpu.py` |
+| `sim-baudmeter` | `tb/tb_baudmeter.sv` | (self-checking) | the bring-up baud meter at 10.0 and 12.9 Mbaud |
+| `sim-resident` | `tb/tb_tllm.sv` | `vectors/gen_sys_test.py` | the whole chip on stories260K: 3 tokens = the simulator's |
+| `sim-streamed` | `tb/tb_ring.sv` | `vectors/gen_ring_test.py` | the whole chip on the tiny streamed model, the host modelled byte by byte (Q, G, T commands, credits) |
+| `sim-prefill` | `tb/tb_ring.sv` | `gen_ring_test.py ... 3` | the same with 3 positions per weight pass |
+| `sim-spec` | `tb/tb_ring.sv` | `vectors/gen_spec_test.py` | speculative verification: drafts 2 right + 1 wrong, incl. the prompt-finishing run |
+| `sim-spec-split` | `tb/tb_ring.sv` | `gen_spec_test.py --split 16` | the same with the int8/int4 split classifier |
+
+Layout:
+
+| folder | contents |
+|--------|----------|
+| `tb/` | testbenches |
+| `models/` | behavioural models: SDRAM (`sdram_model.sv`, tAC 5.4 ns), fp32 behavioural units and VPU used in early bring-up |
+| `vectors/` | Python generators of test vectors (they compile real programs with `tllm` and record the simulator's expected output) |
+| `tools/` | trace diffing when a full-chip test fails: `ring_trace_ref.py` writes the simulator's per-instruction checksums, `diff_trace.py` decodes the program |
+
+Notes: the full-chip testbenches force bytes onto the UART receiver's output
+(1 byte per 4 clocks) so the stream simulates quickly; the SDRAM model needs
+`RD_LAT 2` where the board needs 3; `tb_ring.sv` takes `-DRING_LG`, `-DRAWB`
+(raw reply bytes before the message stream: 1, or 2 with `V`) and
+`-DTIMEOUT_US`. More in docs/verification.md.

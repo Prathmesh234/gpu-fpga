@@ -220,7 +220,7 @@ class BitnetProgram:
         """Low-memory program: two full-width fp32 buffers (X residual, OUT),
         norm weights applied in streamed chunks, FFN buffers inside OUT,
         down_proj as column chunks accumulated into X (fits the 3B)."""
-        D, I, nl, nh, hd, V, S, C, nch = self.D, self.I, self.nl, self.nh, self.hd, self.V, self.S, self.C, self.nch
+        D, I, nl, nh, hd, S, C, nch = self.D, self.I, self.nl, self.nh, self.hd, self.S, self.C, self.nch
         NC = max(c for c in range(16, 513, 16) if D % c == 0)       # norm chunk
         self.NC = NC
         sp = Alloc(8192)
@@ -399,7 +399,7 @@ class BitnetProgram:
         slot (X, normalised input h, attention output o, post-norm h2, FFN
         spill and per-chunk stats). The stream is the single-position stream
         with one embedding row per batch position."""
-        D, I, nl, nh, hd, V, S, C, nch = self.D, self.I, self.nl, self.nh, self.hd, self.V, self.S, self.C, self.nch
+        D, I, nl, nh, hd, S, C, nch = self.D, self.I, self.nl, self.nh, self.hd, self.S, self.C, self.nch
         NC = max(c for c in range(16, 513, 16) if D % c == 0)
         self.NC = NC
         SLOT = self.slot

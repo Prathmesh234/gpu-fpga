@@ -1,0 +1,13 @@
+# tests - Python unit tests
+
+```sh
+make test-python          # or: .venv/bin/python -m pytest -q
+```
+
+| file | checks |
+|------|--------|
+| `test_quant.py` | the quantized-arithmetic contract (`tllm/models/quant.py`): qlinear against an int64 model for every format, worst-case exactness of the fp32/fp64 integer matmul, batched == token-by-token forward, GPTQ beats round-to-nearest |
+| `test_vpu_model.py` | the bit-exact VPU model (`tllm/iss/vpu.py`) and fp32 model (`tllm/arith/fp32.py`) against numpy float64/float32: error bounds of exp / reciprocal / rsqrt over their range, the documented edge cases, table reproducibility, the basic fp32 ops |
+
+The hardware tests (RTL simulation and the board) are in `hw/sim/` and
+`scripts/board/`; the whole ladder is in docs/verification.md.

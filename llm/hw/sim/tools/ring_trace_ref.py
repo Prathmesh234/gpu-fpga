@@ -1,3 +1,7 @@
+"""Write the instruction-set simulator's per-instruction trace of the tiny
+streamed test model (scratch checksums after every issued instruction) to
+build/ring_t/ref_trace.txt, to diff against the RTL trace that hw/sim/tb/tb_ring.sv
+writes (build/ring_t/rtl_trace.txt) when a full-chip test fails."""
 import os
 import numpy as np
 from tllm import paths

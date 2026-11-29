@@ -1,13 +1,15 @@
 `default_nettype none
 `timescale 1ns/1ps
 
-// Host command interface (protocol in tllm_top.sv). Commands are parsed at
+// Host command interface (command list in tllm_top.sv, protocol and flow
+// control in docs/host_link.md). Commands are parsed at
 // any time, also while the controller runs (the weight stream 'T' arrives
 // during generation). SDRAM access goes through the top-level arbiter.
 //
 // FPGA -> host messages are 16-bit little endian:
 //   0x0000..0x7FFF  generated token id
 //   0x8000 | k      ring credit: the chip has consumed k*4096 ring words (k mod 2^14)
+//   0xFFFE          end of one run's tokens (speculative mode, 'V 1')
 //   0xFFFF          end of generation
 // Command replies ('e', 'q', checksums, stats, 'R' data) are raw bytes; the
 // host only issues those while nothing is running.

@@ -1,3 +1,8 @@
+// Full-chip test, resident model: loads the SDRAM image, program and prompt of
+// a compiled llama2.c model (hw/sim/vectors/gen_sys_test.py) into the chip
+// (hw/rtl/tllm_top.sv) and the SDRAM model, starts generation over the real
+// UART and checks every token against the instruction-set simulator's.
+// Run: make sim-resident.
 `timescale 1ns/1ps
 module tb;
   reg clk = 0; always #6.944 clk = ~clk;      // 72 MHz

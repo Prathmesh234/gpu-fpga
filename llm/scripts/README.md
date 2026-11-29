@@ -1,0 +1,40 @@
+# scripts - command-line entry points
+
+Run from `llm/` with the venv's Python (`.venv/bin/python scripts/...`).
+Everything that talks to the board needs the right bitstream loaded
+(`make flash` for the chip, `hw/bringup/` designs for the bring-up probes).
+
+## Running models on the board
+
+| script | does |
+|--------|------|
+| `run_resident.py <model.bin> <tok.bin> "<prompt>" [n]` | llama2.c model resident in SDRAM: compile, upload, generate; `--check --vpu-ref` compares with the simulator |
+| `run_streamed.py <large\|xl\|3B> "<prompt>" [n]` | BitNet streamed from host RAM; `--kmax`, `--spec`, `--draft xl`, `--cls`, `--cls-split`, `--dry` (see its docstring) |
+
+## Reference runs (no board)
+
+| script | does |
+|--------|------|
+| `reference/run_llama2c.py` | a llama2.c model in the instruction-set simulator vs the float model |
+| `reference/run_bitnet.py` | a BitNet model in the simulator: with the same options as `run_streamed.py` and `--vpu ref`, its tokens are exactly what the board must produce |
+| `reference/debug_llama2c.py` | per-layer checksums of a llama2.c run (bring-up aid) |
+
+## Board tests
+
+| script | does |
+|--------|------|
+| `board/stream_smoke.py [kmax]` | the tiny streamed model on the board vs the simulator (kmax 1 or 3) |
+| `board/spec_smoke.py none\|half\|oracle` | speculative verification on the board with no / half-right / oracle drafts; prints the passes needed |
+
+`make board-test` runs all of them plus the stories260K check.
+
+## Bring-up probes (with a design from `hw/bringup/` loaded)
+
+| script | FPGA design | measures |
+|--------|-------------|----------|
+| `bringup/baudmeter.py` | `baudmeter_top` | the bridge's real line rate for every divisor encoding |
+| `bringup/linktest2.py <baud> up\|down ...` | `linktest2_top` | host->FPGA / FPGA->host throughput and losslessness |
+| `bringup/linktest.py` | `linktest_top` | the first echo test (macOS driver) |
+| `bringup/burstprobe.py <baud>` | `linktest_top` | largest lossless write burst through the macOS driver |
+| `bringup/memtest.py` | `memtest_top` | full 8 MB SDRAM write/read test with bandwidth |
+| `bringup/sdprobe.py` | `spibridge_top` | is there a microSD card in the slot? |

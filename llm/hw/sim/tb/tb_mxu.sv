@@ -1,3 +1,8 @@
+// Unit test of the MXU (hw/rtl/compute/mxu.sv) with the real SDRAM controller
+// and the SDRAM model: NCASES random matrices from
+// hw/sim/vectors/gen_mxu_test.py (all formats, headers, strides, column masks,
+// XBUF offsets), each result row compared with the expected value - the raw
+// int32 sum (RAW=1) or the fp32-scaled output (RAW=0). Run: make sim-mxu sim-mxu-fp.
 `timescale 1ns/1ps
 module tb;
   reg clk = 0; always #6.944 clk = ~clk;

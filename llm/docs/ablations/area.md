@@ -35,8 +35,10 @@ Post-route Fmax 114.3 MHz (target 54 MHz; DSP paths are not timed).
 | speculative verification | 87% of LUT positions, "Unable to find legal placement" | per-position best (key, index) x 8 and the 8 drafts moved from registers + muxes into LUT RAM (16 RAM16SDP4), one state-selected read port each | 86.7% |
 | drafts in the prompt-finishing run | 87.8% | `kmax`/`batch`/`K` arithmetic narrowed to 4 bits (the chip keeps state for 8 positions; the compiler asserts kmax <= 8), the new acceptance compare in 5 bits, VPU and DMA busy counters dropped (diagnostics; the 3B's passes overflowed them) | 84.8% |
 
-The controller alone after the last cut: 2.42k LUT + 680 ALU, smaller than
-before the feature (2.60k + 793).
+The controller alone after the last cut: 2.60k LUT + 680 ALU, the same LUTs
+and 14% fewer ALU cells than before the feature (2.60k + 793). (A first
+measurement of 2.42k LUT was taken before the part-select fix below: the X
+bits let synthesis delete logic.)
 
 ## Lessons
 

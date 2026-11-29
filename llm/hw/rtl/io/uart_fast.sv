@@ -6,8 +6,9 @@
 //
 // The bit period is kept in Q4 fixed point (1/16 clock), so baud rates that
 // are not an integer divisor of the clock still average out exactly over a
-// frame instead of drifting. At 72 MHz the common fast rates are exact
-// anyway: 12M = 6 clk/bit, 6M = 12, 4M = 18, 3M = 24, 2M = 36, 1M = 72.
+// frame instead of drifting. The chip runs at 54 MHz on the USB bridge's real
+// 12.9048 Mbaud ("12M", docs/ablations/link_rates.md): 4.18 clocks per bit,
+// lossless over 300 MB. (At 72 MHz the nominal rates are exact: 12M = 6 clk/bit.)
 //
 // RX samples each bit at its centre (measured from the detected start edge,
 // after a 2-FF synchronizer) and returns to IDLE at the centre of the stop

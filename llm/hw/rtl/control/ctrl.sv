@@ -3,13 +3,32 @@
 `include "isa_fields.svh"
 
 // ============================================================================
-// TLLM controller: executes the 128-bit program in IMEM once per token.
-// Units run one at a time; the controller resolves POS/TOK/H-relative fields,
-// starts the unit, waits for `done`, writes back scalar results.
-//   LOOP count,len : run the next `len` instructions `count` times, H = 0..count-1
-//   SETH           : strides for H-relative fields (hs_scr, hs_xb, hs_sd, kvshift)
-//   END            : next TOK = prompt[POS+1] inside the prompt, else SAMP
-//                    (emitted to the host); stop after NGEN emitted -> 0xFFFF
+// TLLM controller: executes the 128-bit program in IMEM once per *run* - one
+// weight pass over a batch of 1..8 positions (instruction set: docs/isa.md,
+// batches and drafts: docs/speculative.md).
+//
+// Per instruction: fetch (S_FETCH, S_FETCH2, S_ADDR), resolve the
+// POS/TOK/H/L/K-relative fields and products (S_PREP), start the unit (VPU,
+// MXU or DMA), wait for its `done` (S_ISSUE, S_WAIT), write back scalar
+// results, advance the pc honouring the active loops:
+//   LOOP  : H = 0..count-1          (heads, chunks)
+//   LOOPL : L = 0..count-1          (layers; may contain a LOOP)
+//   LOOPK : K = 0..BATCH-1          (positions of the batch; rewinds the weight
+//                                    ring each iteration, `pred` skips positions
+//                                    whose next token is not needed)
+//   SETH / SETK : strides for loop-relative addressing / the batch limit KMAX
+// Units run one at a time.
+//
+// Per run (OP_END -> S_END):
+//   * a prefill batch that does not reach the end of the prompt: read the next
+//     prompt token (S_ENDTOK, S_ENDTOK2), size the next batch, rerun;
+//   * a token-emitting run: accept the drafts that equal the chip's own argmax
+//     one position earlier (S_ACC; per-position best (key, index) and the
+//     drafts live in LUT RAM), emit them and the argmax after them (S_EMIT),
+//     continue at the newest token (S_NEXT). In speculative mode (host 'V 1')
+//     each such run first waits for the host's drafts: S_WAITD for generation
+//     runs, S_WAITK (at SETK) for the run that ends the prompt.
+//   * after NGEN tokens: send 0xFFFF (S_STOPW, S_STOP).
 // ============================================================================
 module ctrl #(
     parameter integer IMEM_AW = 10,

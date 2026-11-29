@@ -1,3 +1,6 @@
+// Unit test of the base-3 ternary unpacker (hw/rtl/compute/tern_unpack.sv):
+// NB bytes from hw/sim/vectors/gen_tern_test.py, with valid gaps, must unpack
+// to exactly the expected 2-bit ternary words (16 bytes -> 5 words). Run: make sim-tern.
 `timescale 1ns/1ps
 module tb;
   reg clk = 0; always #5 clk = ~clk;

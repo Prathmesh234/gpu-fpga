@@ -1,3 +1,5 @@
+// Simulation of the SDRAM bring-up design hw/bringup/memtest_top.sv against
+// the SDRAM model (hw/sim/models/sdram_model.sv), driven over its UART.
 `timescale 1ns/1ps
 module tb;
   reg clk = 0; always #6.944 clk = ~clk;      // 72 MHz
