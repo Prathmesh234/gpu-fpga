@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tllm"
+version = "0.9.0"
+description = "Software side of TLLM, an LLM inference chip for the Tang Nano 20K FPGA: compiler, bit-exact reference simulator, host runtime"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "pyusb>=1.2",            # libusb access to the board's USB bridge
+    "sentencepiece>=0.2",    # llama/BitNet tokenizers
+    "safetensors>=0.4",      # BitNet checkpoints
+    "huggingface_hub>=0.20", # tllm.models.fetch (pinned revisions)
+]
+
+[project.optional-dependencies]
+studies = ["pyarrow>=14"]    # WikiText-2 / C4 / TinyStories parquet readers
+dev = ["pytest>=8", "pyflakes>=3"]
+
+[tool.setuptools.packages.find]
+include = ["tllm*"]
+
+[tool.setuptools.package-data]
+"tllm.iss" = ["vpu_tables.hex"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

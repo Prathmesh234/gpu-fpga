@@ -1,0 +1,136 @@
+`timescale 1ns/1ps
+// Streamed-weights system test (vectors from hw/sim/vectors/gen_ring_test.py).
+// The host side is modelled at the byte level: bytes are forced onto the UART
+// receiver's output (1 byte / 4 clocks) so the 150 KB stream simulates in
+// reasonable time; the reply path is the real UART TX. Before each 'T'
+// command the host waits until the ring has room according to the credits it
+// has received (credit k = k*4096 ring words consumed).
+module tb;
+  reg clk = 0; always #6.944 clk = ~clk;
+  localparam integer BAUD = 8_000_000;
+  localparam real BIT_NS = 1e9 / BAUD;
+  reg rx = 1; wire tx; wire [5:0] led;
+  wire sck, cke, cs, cas, ras, wen; wire [3:0] dqm; wire [10:0] a; wire [1:0] ba; wire [31:0] dq;
+  tllm_top #(.PLL_MHZ(72), .BAUD(BAUD), .RD_LAT(2), .TX_GAP(20)) dut (
+    .clk(clk), .uart_rx_in(rx), .uart_tx_out(tx), .led(led),
+    .O_sdram_clk(sck), .O_sdram_cke(cke), .O_sdram_cs_n(cs), .O_sdram_cas_n(cas),
+    .O_sdram_ras_n(ras), .O_sdram_wen_n(wen), .O_sdram_dqm(dqm), .O_sdram_addr(a),
+    .O_sdram_ba(ba), .IO_sdram_dq(dq));
+  sdram_model #(.T_AC(5.4)) mem (.clk(sck), .cke(cke), .cs_n(cs), .ras_n(ras), .cas_n(cas),
+    .we_n(wen), .ba(ba), .a(a), .dqm(dqm), .dq(dq));
+
+  // ---- byte injection ----
+  reg [7:0] inj_d = 0; reg inj_v = 0;
+  initial begin force dut.rxd = inj_d; force dut.rxv = inj_v; end
+  task sendb(input [7:0] b); begin
+    @(negedge clk); inj_d = b; inj_v = 1; @(negedge clk); inj_v = 0; repeat (2) @(negedge clk);
+  end endtask
+
+  // ---- reply path: real UART bytes -> 16-bit messages ----
+  reg [7:0] rb [0:1023]; integer nrb = 0;
+  initial begin : rxp
+    integer i; reg [7:0] b;
+    forever begin
+      @(negedge tx); #(BIT_NS*1.5);
+      for (i=0;i<8;i=i+1) begin b[i] = tx; #(BIT_NS); end
+      rb[nrb] = b; nrb = nrb + 1;
+    end
+  end
+`ifndef RAWB
+`define RAWB 1
+`endif
+  integer ntok = 0, credit_k = 0, done_flag = 0, mi = `RAWB;   // raw reply bytes first ('q', and 'v' in spec tests)
+  reg [15:0] toks [0:255];
+  always @(nrb) begin
+    while (mi + 1 < nrb) begin
+      if ({rb[mi+1], rb[mi]} == 16'hFFFF) done_flag = 1;
+      else if ({rb[mi+1], rb[mi]} == 16'hFFFE) ;             // end of a speculative run
+      else if (rb[mi+1][7]) credit_k = {rb[mi+1][5:0], rb[mi]};
+      else begin toks[ntok] = {rb[mi+1], rb[mi]}; ntok = ntok + 1;
+                 $display("[%0t] token %0d = %0d", $time, ntok, {rb[mi+1], rb[mi]}); $fflush; end
+      mi = mi + 2;
+    end
+  end
+
+  // ---- stream file ----
+  integer fd, nwords, len, k, sent_words = 0, rc, b, nrec = 0, err = 0, ngen;
+  localparam integer RING = 1 << `RING_LG;
+  reg [15:0] expv [0:255];
+  initial begin
+    mem.zero(); $readmemh("build/ring_t/sdram.hex", mem.mem);
+    $readmemh("build/ring_t/imem0.hex", dut.imem0); $readmemh("build/ring_t/imem1.hex", dut.imem1);
+    $readmemh("build/ring_t/imem2.hex", dut.imem2); $readmemh("build/ring_t/imem3.hex", dut.imem3);
+    $readmemh("build/ring_t/expect.hex", expv);
+    ngen = expv[0];
+    #320000;
+    fd = $fopen("build/ring_t/stream.hex", "r");
+    while (!$feof(fd)) begin
+      rc = $fscanf(fd, "%h %h\n", nwords, len);
+      if (rc != 2) break;
+      if (nwords == 24'hffffff) begin
+        // host waits for the chip's tokens before choosing the next drafts
+        wait (ntok >= len);
+        continue;
+      end
+      // flow control: never more than RING words ahead of what was consumed
+      if (nwords > 0) begin
+        while (sent_words + nwords > credit_k * 4096 + RING) @(negedge clk);
+        sent_words = sent_words + nwords;
+      end
+      for (k = 0; k < len; k = k + 1) begin rc = $fscanf(fd, "%h", b); sendb(b[7:0]); end
+      if (nrec == 0) begin wait (nrb >= 1); $display("ring config reply: %c", rb[0]); end
+      nrec = nrec + 1;
+    end
+    $display("[%0t] stream sent: %0d records, %0d ring words", $time, nrec, sent_words); $fflush;
+    wait (done_flag);
+    #2000;
+    for (k = 0; k < ngen; k = k + 1) if (toks[k] !== expv[1+k]) begin
+      err = err + 1; $display("token %0d: got %0d exp %0d", k, toks[k], expv[1+k]);
+    end
+    $display("%0d tokens, %0d errors, last credit %0d, sdram model errs %0d", ntok, err, credit_k, mem.errors);
+    if (err == 0 && ntok >= ngen && mem.errors == 0) $display("PASS"); else $display("FAIL");
+    $finish;
+  end
+  integer tfd; initial tfd = $fopen("build/ring_t/rtl_trace.txt", "w");
+  function [31:0] csum(input integer lo, input integer n);
+    integer q; reg [31:0] acc; begin acc = 0; for (q = 0; q < n; q = q + 1) acc = acc + dut.scratch[lo + q]; csum = acc; end
+  endfunction
+  always @(posedge clk) if (dut.u_ctrl.st == 4'd6 && dut.u_ctrl.pos < 3)
+    $fdisplay(tfd, "%0d %0d %0d %0d %0d %08x %08x s1=%08x s10=%08x s11=%08x", dut.u_ctrl.pos, dut.u_ctrl.L,
+              dut.u_ctrl.H, dut.u_ctrl.pc, dut.ring_read, csum(0, 64), csum(64, 64),
+              dut.u_ctrl.sreg[1], dut.u_ctrl.sreg[10], dut.u_ctrl.sreg[11]);
+  integer nmw = 0;
+  always @(posedge clk) if (dut.u_mxu.sp_we && nmw < 400) begin
+    nmw = nmw + 1;
+    if (nmw >= 49 && nmw <= 66) $display("[%0t] mxu write #%0d addr %0d data %08x (unit %0d, pc %0d, H %0d)", $time, nmw,
+      dut.u_mxu.sp_waddr, dut.u_mxu.sp_wdata, dut.u_ctrl.unit, dut.u_ctrl.pc, dut.u_ctrl.H);
+  end
+  always @(posedge clk) if (dut.u_ctrl.st == 4'd6 && (dut.u_ctrl.pc == 56 || dut.u_ctrl.pc == 70) && dut.u_ctrl.pos == 0)
+    $display("[%0t] issue pc %0d H %0d: mxu writes so far %0d", $time, dut.u_ctrl.pc, dut.u_ctrl.H, nmw);
+  reg dumped2 = 0; integer dd; integer tfd2; initial tfd2 = $fopen("build/ring_t/rtl_ring.txt", "w");
+  always @(posedge clk) if (!dumped2 && dut.u_ctrl.st == 4'd6 && dut.u_ctrl.pc == 71 && dut.u_ctrl.pos == 0 && dut.u_ctrl.H == 0) begin
+    dumped2 = 1;
+    $write("RTL VT words:");
+    for (dd = 0; dd < 16; dd = dd + 1) $write(" %08x", mem.mem[528 + 80 + dd * 4]);
+    $display("");
+    for (dd = 0; dd < 1200; dd = dd + 1) $fdisplay(tfd2, "%08x", mem.mem[2048 + dd]);
+    $display("RTL VS[0]: %08x s4 %08x  XP word: %08x %08x %08x %08x", mem.mem[528 + 144], dut.u_ctrl.sreg[4],
+             dut.xb0[`XPW], dut.xb1[`XPW], dut.xb2[`XPW], dut.xb3[`XPW]);
+  end
+  reg dumped = 0; integer qq;
+  always @(posedge clk) if (!dumped && dut.u_ctrl.st == 4'd6 && dut.u_ctrl.pc == 72) begin
+    dumped = 1;
+    for (qq = 64; qq < 128; qq = qq + 1) $write("%08x%s", dut.scratch[qq], (qq % 8 == 7) ? "\n" : " ");
+  end
+  initial begin #(`TIMEOUT_US * 1000.0);
+    $display("TIMEOUT: ctrl st %0d pc %0d unit %0d pos %0d; ring written %0d read %0d; sent %0d credit %0d; mxu busy %0d dma st %0d",
+      dut.u_ctrl.st, dut.u_ctrl.pc, dut.u_ctrl.unit, dut.u_ctrl.pos, dut.ring_written, dut.ring_read,
+      sent_words, credit_k, dut.u_mxu.busy, dut.u_dma.st);
+    $display("  host_if: hs %0d w_left %0d w_reserved %0d wf_cnt %0d w_issued %0d sd_valid %0d tmode %0d left %0d",
+      dut.u_host.hs, dut.u_host.w_left, dut.u_host.w_reserved, dut.u_host.wf_cnt, dut.u_host.w_issued,
+      dut.u_host.sd_valid, dut.u_host.tmode, dut.u_host.left);
+    $finish; end
+  initial forever begin #(2000000.0);
+    $display("[%0t] pc %0d unit %0d pos %0d written %0d read %0d sent %0d", $time, dut.u_ctrl.pc, dut.u_ctrl.unit,
+      dut.u_ctrl.pos, dut.ring_written, dut.ring_read, sent_words); $fflush; end
+endmodule

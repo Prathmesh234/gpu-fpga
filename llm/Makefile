@@ -1,0 +1,124 @@
+# TLLM - build, verify and run. Run every target from this directory (llm/).
+#
+#   make help          list the targets
+#   make test          everything that needs no board: Python tests + all RTL tests
+#   make test-quick    Python tests + the fast RTL unit tests (~2 min)
+#   make bitstream     the chip (54 MHz, 12.9 Mbaud link) -> build/tllm54.fs
+#   make flash         load build/tllm54.fs into the FPGA (SRAM, until power-off)
+#   make board-test    bit-exact checks on the board (needs the chip flashed)
+#
+# Tools: python venv in .venv (see README.md), iverilog/vvp, and the OSS CAD
+# suite (yosys, nextpnr-himbaechel, gowin_pack, openFPGALoader) for bitstreams.
+# Logs of every RTL test go to build/sim/<test>.log; test vectors to build/*_t/.
+
+PY        ?= .venv/bin/python
+export PYTHONPATH := $(CURDIR)$(if $(PYTHONPATH),:$(PYTHONPATH))   # the tllm package, without relying on an install
+IVERILOG  ?= iverilog -g2012 -I hw/rtl/include
+VVP       ?= vvp -n
+CHIP      := $(shell grep -v '^ *//' hw/rtl/chip.f)
+SDRAM     := hw/sim/models/sdram_model.sv
+STORIES   ?= cache/tinyllamas/stories260K/stories260K.bin
+TOKENIZER ?= cache/tinyllamas/stories260K/tok512.bin
+OSS       ?= $(HOME)/Tools/oss-cad-suite/environment
+SIM       := build/sim
+
+# The streamed-model tests share build/ring_t/, so tests never run in parallel.
+.NOTPARALLEL:
+.PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system \
+        sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter \
+        sim-resident sim-streamed sim-prefill sim-spec sim-spec-split \
+        isa bitstream flash board-test
+
+help:
+	@grep -E '^#   make' Makefile | sed 's/^#   //'
+	@echo; echo "RTL tests: $(filter sim-%,$(MAKEFILE_LIST:%=)) sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter"
+	@echo "           sim-resident sim-streamed sim-prefill sim-spec sim-spec-split"
+
+test: test-python test-rtl
+test-quick: test-python rtl-units
+test-rtl: rtl-units rtl-system
+rtl-units: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-baudmeter sim-fp32 sim-vpu
+rtl-system: sim-resident sim-streamed sim-prefill sim-spec sim-spec-split
+
+test-python:
+	$(PY) -m pytest -q
+
+lint:
+	$(PY) -m pyflakes tllm scripts studies tests hw/sim | grep -v "tllm/iss/vpu.py.*undefined name" || true
+	$(IVERILOG) -Wall -s tllm_top -o /dev/null $(CHIP) 2>&1 | grep -viE "timescale|implicit|inherit" || true
+
+# Compile testbench $(1) with sources $(2) and defines $(3) into $(SIM)/$(4).vvp,
+# run it and require a line starting with PASS.
+define rtl_test
+	@mkdir -p $(SIM)
+	$(IVERILOG) -s tb $(3) -o $(SIM)/$(4).vvp hw/sim/tb/$(1).sv $(2)
+	@$(VVP) $(SIM)/$(4).vvp > $(SIM)/$(4).log 2>&1; \
+	 if grep -q '^PASS' $(SIM)/$(4).log; then echo "PASS  $(4)"; \
+	 else echo "FAIL  $(4)  ($(SIM)/$(4).log)"; tail -5 $(SIM)/$(4).log; exit 1; fi
+endef
+
+# ---- unit tests
+sim-fifo:                         # FWFT FIFO: random valid/ready, then 1 word/clock
+	$(call rtl_test,tb_fifo,hw/rtl/memory/fifo_fwft.sv,,fifo)
+
+sim-tern:                         # base-3 bytes -> 2-bit ternary words
+	$(PY) hw/sim/vectors/gen_tern_test.py 4096
+	$(call rtl_test,tb_tern,hw/rtl/compute/tern_unpack.sv,-DNB=4096,tern)
+
+sim-mxu:                          # MXU raw int32 accumulation, all formats/strides
+	@n=$$($(PY) hw/sim/vectors/gen_mxu_test.py 1 24 | awk '{print $$1}'); echo "$$n cases"; \
+	 $(MAKE) --no-print-directory _mxu NCASES=$$n RAW=1 NAME=mxu
+sim-mxu-fp:                       # ... and the fp32 post stage (row scale x activation scale)
+	@n=$$($(PY) hw/sim/vectors/gen_mxu_test.py 2 24 fp | awk '{print $$1}'); echo "$$n cases"; \
+	 $(MAKE) --no-print-directory _mxu NCASES=$$n RAW=0 NAME=mxu_fp
+_mxu:
+	$(call rtl_test,tb_mxu,$(CHIP) $(SDRAM),-DNCASES=$(NCASES) -DRAW=$(RAW),$(NAME))
+
+sim-baudmeter:                    # bit-rate meter used to measure the USB bridge
+	$(call rtl_test,tb_baudmeter,hw/bringup/baudmeter_top.sv hw/rtl/board/pll.sv,-DBIT_NS=100.0,baudmeter_10M)
+	$(call rtl_test,tb_baudmeter,hw/bringup/baudmeter_top.sv hw/rtl/board/pll.sv,-DBIT_NS=77.49,baudmeter_12M9)
+
+sim-fp32:                         # fp32 units vs the bit-exact Python model (random + specials)
+	$(PY) hw/sim/test_fp32.py --n 200000 --runs 2
+
+sim-vpu:                          # VPU command streams vs the bit-exact Python model
+	$(PY) hw/sim/test_vpu.py --cmds 400 --runs 2
+
+# ---- full-chip tests (the chip's tokens must equal the reference simulator's)
+sim-resident:                     # stories260K resident in SDRAM, 3 tokens
+	$(PY) hw/sim/vectors/gen_sys_test.py $(STORIES) 3 --vpu ref
+	$(call rtl_test,tb_tllm,$(CHIP) $(SDRAM),-DTIMEOUT_US=20000,resident)
+
+sim-streamed:                     # tiny model streamed through the UART/ring, kmax 1
+	$(PY) hw/sim/vectors/gen_ring_test.py 3 13 1
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DXPW=7,streamed)
+
+sim-prefill:                      # ... prompt prefill, 3 positions per weight pass
+	$(PY) hw/sim/vectors/gen_ring_test.py 6 13 3
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DXPW=7,prefill)
+
+sim-spec:                         # speculative verification, drafts 2 right + 1 wrong
+	$(PY) hw/sim/vectors/gen_spec_test.py 10
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DXPW=7 -DRAWB=2,spec)
+
+sim-spec-split:                   # ... with the int8/int4 split classifier
+	$(PY) hw/sim/vectors/gen_spec_test.py 10 --split 16
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DXPW=7 -DRAWB=2,spec_split)
+
+# ---- generated sources, bitstream, board
+isa:                              # regenerate hw/rtl/include/isa_fields.svh from tllm/isa.py
+	$(PY) -m tllm.isa
+
+bitstream:
+	FREQ=54 bash hw/build.sh tllm_top tllm54 -set PLL_MHZ 54 -set RD_LAT 3 -set CAP_NEG 1 -set BAUD 12904800
+
+flash:
+	. $(OSS) && openFPGALoader -b tangnano20k build/tllm54.fs
+
+board-test:                       # every check compares the board with the bit-exact reference
+	$(PY) scripts/run_resident.py $(STORIES) $(TOKENIZER) "Once upon a time" 40 --check --vpu-ref
+	$(PY) scripts/board/stream_smoke.py 1
+	$(PY) scripts/board/stream_smoke.py 3
+	$(PY) scripts/board/spec_smoke.py none
+	$(PY) scripts/board/spec_smoke.py half
+	$(PY) scripts/board/spec_smoke.py oracle

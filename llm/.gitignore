@@ -1,6 +1,9 @@
-# build outputs, Python venv, downloaded model weights
-build/
-.venv/
-models/cache/
+# not tracked: build outputs and test vectors, the Python venv, downloaded
+# checkpoints/datasets (all three may be directories or symlinks)
+build
+.venv
+cache
 __pycache__/
 *.pyc
+*.egg-info/
+.pytest_cache/
