@@ -306,14 +306,14 @@ def causal_attention(q, cache, layer, S, mask, attn_int8=False):
     qg = q.reshape(B, T, Hkv, m, hs).transpose(0, 2, 3, 1, 4).reshape(B, Hkv, m * T, hs)
     # bound the (B, g, m*T, S) score temporaries by chunking over kv heads
     step = max(1, ATTN_CHUNK // max(1, B * m * T * S))
-    out = np.concatenate([_attend(qg[:, g:g + step], cache, layer, S, mask, attn_int8, g, step)
+    out = np.concatenate([_attend(qg[:, g:g + step], cache, layer, S, mask, attn_int8, g)
                           for g in range(0, Hkv, step)], axis=1)       # (B, Hkv, m*T, hs)
     out = out.reshape(B, Hkv, m, T, hs).transpose(0, 3, 1, 2, 4)
     return out.reshape(B, T, H * hs).astype(np.float32)
 
 
-def _attend(qg, cache, layer, S, mask, attn_int8, g0, step):
-    """Attention for kv heads g0..g0+step-1; qg: (B, g, m*T, hs) -> (B, g, m*T, hs)."""
+def _attend(qg, cache, layer, S, mask, attn_int8, g0):
+    """Attention for kv heads g0..g0+g-1; qg: (B, g, m*T, hs) -> (B, g, m*T, hs)."""
     B, G, mT, hs = qg.shape
     T = mask.shape[0]
     m = mT // T
@@ -403,15 +403,17 @@ class Transformer:
         S = pos0 + T
         # causal mask: query at absolute position pos0+t sees keys 0..pos0+t
         mask = np.arange(S)[None, :] > (pos0 + np.arange(T))[:, None]   # (T, S)
+
         def mm(x, name, l=None):
+            """linear() with the optional capture hook (GPTQ calibration)."""
             if self.capture is not None:
                 self.capture(name, l, x)
             return linear(x, self.w[name] if l is None else self.w[name][l], act)
 
         for l in range(cfg.n_layers):
             xb = rmsnorm(x, self.w["rms_att"][l])
-            q = mm(xb, "wq", l).reshape(B, T, H, hs)
-            k = linear(xb, self.w["wk"][l], act).reshape(B, T, Hkv, hs)
+            q = mm(xb, "wq", l).reshape(B, T, H, hs)       # wk, wv (and w3) share the
+            k = linear(xb, self.w["wk"][l], act).reshape(B, T, Hkv, hs)   # input captured once
             v = linear(xb, self.w["wv"][l], act).reshape(B, T, Hkv, hs)
             q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
             cache.store(l, pos0, k, v)

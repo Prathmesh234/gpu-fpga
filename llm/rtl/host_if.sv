@@ -83,7 +83,7 @@ module host_if (
             hs <= H_CMD; rep_n <= 0; tok_hi_pend <= 1'b0; sd_valid <= 1'b0; w_left <= 0;
         end else begin
             // ---------------- TX ----------------
-            if (tok_valid) begin
+            if (tok_valid && !tok_hi_pend) begin
                 tx_d <= tok_out[7:0]; tx_v <= 1'b1; tok_hi <= tok_out[15:8]; tok_hi_pend <= 1'b1;
             end else if (tok_hi_pend && tx_room) begin
                 tx_d <= tok_hi; tx_v <= 1'b1; tok_hi_pend <= 1'b0;

@@ -1,14 +1,6 @@
 `default_nettype none
 `timescale 1ns/1ps
-`ifndef FP_ITOF_LAT
-`define FP_ITOF_LAT 2
-`endif
-`ifndef FP_MUL_LAT
-`define FP_MUL_LAT 3
-`endif
-`ifndef FP_ADD_LAT
-`define FP_ADD_LAT 3
-`endif
+`include "fp32_lat.svh"
 
 // MXU post stage: y = fmul(fmul(itof(acc), row_scale), x_scale), and in
 // accumulate mode y = fadd(scratch[out + row], y). Fully pipelined (one row

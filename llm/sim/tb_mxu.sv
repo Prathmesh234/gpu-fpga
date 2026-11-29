@@ -9,7 +9,7 @@ module tb;
   wire sd_valid, sd_ready, rv; wire [20:0] sd_addr; wire [8:0] sd_len; wire [31:0] rd; wire idone;
   sdram_stream #(.RD_LAT(2), .INIT_CYC(100), .REF_CYC(1000)) sd (.clk(clk), .rst(rst),
     .cmd_valid(sd_valid), .cmd_ready(sd_ready), .cmd_we(1'b0), .cmd_addr(sd_addr), .cmd_len(sd_len),
-    .cmd_wbe(4'hF), .rd_valid(rv), .rd_data(rd), .wr_req(), .wr_data(32'd0), .init_done(idone),
+    .cmd_wbe(4'hF), .cmd_tag(2'd0), .rd_tag(), .wr_tag(), .rd_valid(rv), .rd_data(rd), .wr_req(), .wr_data(32'd0), .init_done(idone),
     .sdram_cke(cke), .sdram_cs_n(cs), .sdram_ras_n(ras), .sdram_cas_n(cas), .sdram_we_n(wen),
     .sdram_ba(ba), .sdram_a(a), .sdram_dqm(dqm), .sdram_dq(dq));
   // XBUF and SCRATCH behavioural memories (1-cycle read)

@@ -69,6 +69,10 @@ module mxu #(
     reg [9:0]  c_xbase;
     reg [12:0] c_out;
     reg [13:0] c_ncols;
+    // column mask: words < mk_word are fully valid, word mk_word has mk_lanes
+    // valid lanes, later words none (only when c_ncols != 0)
+    reg [9:0]  mk_word;
+    reg [4:0]  mk_lanes;
 
     // ---------------- request generator ----------------
     // contiguous: one segment of rows*rowlen words; strided: one segment per row
@@ -129,7 +133,7 @@ module mxu #(
     reg        s1_v, s1_first, s1_last;
     reg [31:0] s1_w;
     reg [1:0]  s1_lane;
-    reg [13:0] s1_col0;                  // column of weight lane 0
+    reg        s1_mfull, s1_mlast;       // column mask class of this word
     reg [15:0] s1_row;
     reg [31:0] row_scale;                // header of the current row
     reg [31:0] s1_rs;
@@ -149,7 +153,8 @@ module mxu #(
                     s1_last  <= last_w;
                     s1_w     <= sd_rdata;
                     s1_lane  <= (c_fmt == 2'd0) ? k[1:0] : (c_fmt == 2'd1) ? {1'b0, k[0]} : 2'd0;
-                    s1_col0  <= (c_fmt == 2'd0) ? {k, 2'b0} : (c_fmt == 2'd1) ? {1'b0, k, 3'b0} : {k, 4'b0};
+                    s1_mfull <= (c_ncols == 0) || (k < mk_word);
+                    s1_mlast <= (c_ncols != 0) && (k == mk_word);
                     s1_row   <= rc;
                     s1_rs    <= c_hdr ? row_scale : c_rscale;
                 end
@@ -189,7 +194,7 @@ module mxu #(
                               (s1_w[2*i +: 2] == 2'b11) ? -8'sd1 : 8'sd0;
                 end
             endcase
-            if (c_ncols != 0 && (s1_col0 + i) >= c_ncols) a_l[i] <= 8'sd0;
+            if (!s1_mfull && !(s1_mlast && i < mk_lanes)) a_l[i] <= 8'sd0;
         end
     end
 
@@ -267,6 +272,9 @@ module mxu #(
             c_fmt <= fmt; c_hdr <= hdr; c_xscale <= xscale; c_rscale <= rscale;
             c_xbase <= xbase; c_out <= out; c_argmax <= argmax; c_accum <= accum;
             c_ncols <= ncols;
+            // ncols - 1 split into word index and lane, per format
+            mk_word  <= (fmt == 2'd0) ? ((ncols - 14'd1) >> 2) : (fmt == 2'd1) ? ((ncols - 14'd1) >> 3) : ((ncols - 14'd1) >> 4);
+            mk_lanes <= ((fmt == 2'd0) ? ((ncols - 14'd1) & 14'd3) : (fmt == 2'd1) ? ((ncols - 14'd1) & 14'd7) : ((ncols - 14'd1) & 14'd15)) + 5'd1;
         end else if (busy) begin
             if (po_v) begin
                 rows_done <= rows_done + 1'b1;

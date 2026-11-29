@@ -169,7 +169,7 @@ def main():
             a = account(s, lf, cf)
             print(f"| {s.name} | {v} | {mb(a['layers'])} | {mb(a['cls'])} | **{mb(a['per_token'])}** | "
                   f"{mb(a['kv'])} | {mb(a['storage'])} | {'yes' if a['fits'] else 'no'} | {a['stream_s']:.2f} |")
-    print(f"\n### BitNet models (ternary layer weights; 2-bit packing, 1.6-bit in brackets)\n")
+    print("\n### BitNet models (ternary layer weights; 2-bit packing, 1.6-bit in brackets)\n")
     print("| model | variant | ternary layers MB | head MB | **bytes/token MB** | KV MB (256) | stream s/tok |")
     print("|---|---|---:|---:|---:|---:|---:|")
     for s in bit:

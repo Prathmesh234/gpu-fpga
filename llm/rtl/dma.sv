@@ -1,5 +1,6 @@
 `default_nettype none
 `timescale 1ns/1ps
+`include "fp32_lat.svh"
 
 // ============================================================================
 // DMA engine (modes as in ref/isa.py):

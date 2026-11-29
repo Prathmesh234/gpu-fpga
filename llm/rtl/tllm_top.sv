@@ -61,7 +61,7 @@ module tllm_top #(
                    .INIT_CYC(PLL_MHZ * 210), .REF_CYC(PLL_MHZ * 14)) u_sd (
         .clk(sclk), .rst(rst),
         .cmd_valid(sd_valid), .cmd_ready(sd_ready), .cmd_we(sd_we), .cmd_addr(sd_addr), .cmd_len(sd_len),
-        .cmd_wbe(sd_wbe), .rd_valid(sd_rvalid), .rd_data(sd_rdata), .wr_req(sd_wreq), .wr_data(sd_wdata),
+        .cmd_wbe(sd_wbe), .cmd_tag(2'd0), .rd_tag(), .wr_tag(), .rd_valid(sd_rvalid), .rd_data(sd_rdata), .wr_req(sd_wreq), .wr_data(sd_wdata),
         .init_done(sd_init),
         .sdram_cke(O_sdram_cke), .sdram_cs_n(O_sdram_cs_n), .sdram_ras_n(O_sdram_ras_n),
         .sdram_cas_n(O_sdram_cas_n), .sdram_we_n(O_sdram_wen_n), .sdram_ba(O_sdram_ba),

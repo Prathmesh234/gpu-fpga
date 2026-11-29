@@ -53,7 +53,7 @@ module memtest_top #(
     sdram_stream #(.CL(CL), .RD_LAT(RD_LAT), .CAP_NEG(CAP_NEG),
                    .INIT_CYC(PLL_MHZ * 210), .REF_CYC(PLL_MHZ * 14)) u_sd (
         .clk(sclk), .rst(rst),
-        .cmd_valid(c_valid), .cmd_ready(c_ready), .cmd_we(c_we), .cmd_addr(c_addr), .cmd_len(9'd256), .cmd_wbe(4'hF),
+        .cmd_valid(c_valid), .cmd_ready(c_ready), .cmd_we(c_we), .cmd_addr(c_addr), .cmd_len(9'd256), .cmd_wbe(4'hF), .cmd_tag(2'd0), .rd_tag(), .wr_tag(),
         .rd_valid(rv), .rd_data(rdat), .wr_req(wreq), .wr_data(wdat), .init_done(idone),
         .sdram_cke(O_sdram_cke), .sdram_cs_n(O_sdram_cs_n), .sdram_ras_n(O_sdram_ras_n),
         .sdram_cas_n(O_sdram_cas_n), .sdram_we_n(O_sdram_wen_n), .sdram_ba(O_sdram_ba),

@@ -3,8 +3,9 @@
 Everything lands under llm/models/cache/ (gitignored), one directory per source.
 Revisions are pinned so the numbers in llm/docs/models.md are reproducible.
 
-    llm/.venv/bin/python llm/models/fetch.py tinyllamas tokenizer tinystories
-    llm/.venv/bin/python llm/models/fetch.py bitnet-meta bitnet-large wikitext
+    llm/.venv/bin/python llm/models/fetch.py tinyllamas tokenizer tinystories \
+        tinystories-train llama2c-src
+    llm/.venv/bin/python llm/models/fetch.py bitnet-meta bitnet-large wikitext c4
     llm/.venv/bin/python llm/models/fetch.py bitnet-3b        # 13.3 GB fp32
 
 Targets:
@@ -17,9 +18,12 @@ Targets:
   bitnet-3b     1bitLLM/bitnet_b1_58-3B weights (13.3 GB fp32)
   wikitext      Salesforce/wikitext wikitext-2-raw-v1 test parquet
   c4            allenai/c4 en/c4-validation.00000-of-00008.json.gz (40 MB)
-  tinystories-train  first TinyStories train parquet shard (249 MB, vocab stats)
+  tinystories-train  first TinyStories train parquet shard (249 MB; GPTQ calibration,
+                vocabulary statistics)
+  llama2c-src   git clone of karpathy/llama2.c at the pinned commit (for run.c checks)
 """
 import os
+import subprocess
 import sys
 import urllib.request
 
@@ -118,6 +122,14 @@ def fetch_c4():
         os.link(path, dst)
 
 
+def fetch_llama2c_src():
+    d = os.path.join(CACHE, "llama2.c")
+    if not os.path.isdir(d):
+        subprocess.run(["git", "clone", "-q", "https://github.com/karpathy/llama2.c.git", d], check=True)
+    subprocess.run(["git", "-C", d, "checkout", "-q", LLAMA2C_COMMIT], check=True)
+    print(f"  {d} @ {LLAMA2C_COMMIT}")
+
+
 def fetch_tinystories_train():
     hf("roneneldan/TinyStories", "data/train-00000-of-00004-2d5a1467fff1081b.parquet",
        _local("tinystories"), TINYSTORIES_REV, repo_type="dataset")
@@ -134,6 +146,7 @@ TARGETS = {
     "wikitext": fetch_wikitext,
     "c4": fetch_c4,
     "tinystories-train": fetch_tinystories_train,
+    "llama2c-src": fetch_llama2c_src,
 }
 
 if __name__ == "__main__":

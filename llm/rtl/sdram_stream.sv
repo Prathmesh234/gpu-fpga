@@ -52,9 +52,12 @@ module sdram_stream #(
     input  wire [20:0] cmd_addr,
     input  wire [8:0]  cmd_len,
     input  wire [3:0]  cmd_wbe,          // write byte enables, applied to every beat
+    input  wire [1:0]  cmd_tag,          // requester id, returned with the data
 
     output reg         rd_valid,
     output reg  [31:0] rd_data,
+    output reg  [1:0]  rd_tag,           // tag of the read this word belongs to
+    output wire [1:0]  wr_tag,           // tag of the write consuming wr_data (with wr_req)
     output wire        wr_req,
     input  wire [31:0] wr_data,
 
@@ -101,12 +104,14 @@ module sdram_stream #(
     reg [20:0] r_addr;
     reg [8:0]  r_len;
     reg [3:0]  r_wbe;
+    reg [1:0]  r_tag, cap_tag;
     reg [8:0]  wcnt;
     reg [3:0]  cap_wait;
     reg [8:0]  cap_left;
 
     assign init_done = (st >= S_IDLE);
     assign cmd_ready = (st == S_IDLE) && !ref_due;
+    assign wr_tag = r_tag;
     assign wr_req = ((st == S_ACT) && (t == 0) && r_we) ||
                     ((st == S_WR) && (wcnt < r_len));
 
@@ -131,6 +136,7 @@ module sdram_stream #(
             else if (cap_left != 0) begin
                 rd_data  <= dq_in;
                 rd_valid <= 1'b1;
+                rd_tag   <= cap_tag;
                 cap_left <= cap_left - 1'b1;
             end
 
@@ -155,7 +161,7 @@ module sdram_stream #(
                     if (ref_due) begin
                         cmd <= C_REF; ref_due <= 1'b0; t <= T_RFC; st <= S_REF;
                     end else if (cmd_valid) begin
-                        r_we <= cmd_we; r_addr <= cmd_addr; r_len <= cmd_len; r_wbe <= cmd_wbe;
+                        r_we <= cmd_we; r_addr <= cmd_addr; r_len <= cmd_len; r_wbe <= cmd_wbe; r_tag <= cmd_tag;
                         cmd <= C_ACT; sdram_ba <= cmd_addr[9:8]; sdram_a <= cmd_addr[20:10];
                         t <= T_RCD - 1; st <= S_ACT;
                     end
@@ -171,7 +177,7 @@ module sdram_stream #(
                         wcnt <= 9'd1; st <= S_WR;
                     end else begin
                         cmd <= C_RD; sdram_dqm <= 4'h0;
-                        cap_wait <= RD_LAT; cap_left <= r_len;
+                        cap_wait <= RD_LAT; cap_left <= r_len; cap_tag <= r_tag;
                         t <= rd_hold - 1'b1; st <= S_RD;
                     end
                 end

@@ -20,7 +20,8 @@ Metrics per variant (all variants run in lockstep on the same windows):
              same (float) prefix, picks the same token
   gen_div    free-running: number of leading generated tokens identical to the
              float model's greedy output (256 = identical throughout)
-Results are also written to llm/models/cache/results/<model>.json.
+Results are also written to llm/models/cache/results/<model>.json (new runs
+are merged into an existing file); `eval_ppl.py --report` renders all of them.
 """
 import argparse
 import json
@@ -177,7 +178,37 @@ def table(res):
     return "\n".join(lines)
 
 
+def report(models=tuple(llama2c.MODELS)):
+    """Markdown: per-model tables + a cross-model Δppl / top-1 summary from saved JSON."""
+    res = {}
+    for m in models:
+        path = os.path.join(RESULTS, f"{m}.json")
+        if os.path.exists(path):
+            res[m] = json.load(open(path))
+    out = []
+    names = [v for v in VARIANTS if any(v in r["variants"] for r in res.values())]
+    out.append("| variant | weights | " + " | ".join(f"{m} Δppl / top-1" for m in res) + " |")
+    out.append("|---|---|" + "---:|" * len(res))
+    for v in names:
+        cells = []
+        for m, r in res.items():
+            x, ref = r["variants"].get(v), r["variants"]["fp32"]["ppl"]
+            cells.append("—" if x is None else f"{100 * (x['ppl'] / ref - 1):+.1f}% / {100 * x['top1']:.1f}%")
+        out.append(f"| {v} | {VARIANTS[v][1]} | " + " | ".join(cells) + " |")
+    out.append("")
+    out.append("| model | fp32 ppl |")
+    out.append("|---|---:|")
+    for m, r in res.items():
+        out.append(f"| {m} | {r['variants']['fp32']['ppl']:.4f} |")
+    for r in res.values():
+        out += ["", table(r)]
+    return "\n".join(out)
+
+
 def main():
+    if "--report" in sys.argv:
+        print(report())
+        return
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("models", nargs="+", choices=list(llama2c.MODELS))
     ap.add_argument("--variants", nargs="+", default=DEFAULT, choices=list(VARIANTS))

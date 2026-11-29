@@ -83,6 +83,8 @@ module ctrl #(
     reg [127:0] ins;
     assign d_pos = pos;
 
+    // POS/TOK products, registered in S_PREP (one cycle before S_ISSUE)
+    reg [20:0] p_mul, t_mul;
     // head loop
     reg        in_loop;
     reg [IMEM_AW-1:0] lp_start, lp_end;
@@ -104,7 +106,7 @@ module ctrl #(
 
     localparam S_IDLE = 4'd0, S_TOK0 = 4'd1, S_TOK0B = 4'd2, S_FETCH = 4'd3, S_FETCH2 = 4'd4,
                S_ADDR = 4'd5, S_ISSUE = 4'd6, S_WAIT = 4'd7, S_END = 4'd8, S_ENDTOK = 4'd9,
-               S_ENDTOK2 = 4'd10, S_STOP = 4'd11;
+               S_ENDTOK2 = 4'd10, S_STOP = 4'd11, S_STOPW = 4'd12, S_PREP = 4'd13;
     reg [3:0] st;
     integer i;
 
@@ -145,7 +147,12 @@ module ctrl #(
 
                 S_FETCH:  begin im_raddr <= pc; st <= S_FETCH2; end
                 S_FETCH2: st <= S_ADDR;                 // IMEM data valid next cycle
-                S_ADDR:   begin ins <= im_rdata; st <= S_ISSUE; end
+                S_ADDR:   begin ins <= im_rdata; st <= S_PREP; end
+                S_PREP: begin
+                    p_mul <= pos * ((op == OP_MXU) ? ins[`M_PSTRIDE] : ins[`D_PSTRIDE]);
+                    t_mul <= tok * ins[`D_TSTRIDE];
+                    st <= S_ISSUE;
+                end
                 S_ISSUE: begin
                     if (skip || op == OP_NOP) advance();
                     else case (op)
@@ -179,7 +186,7 @@ module ctrl #(
                         end
                         OP_MXU: begin
                             m_start  <= 1'b1; unit <= 2'd2;
-                            m_base   <= ins[`M_BASE] + pos * ins[`M_PSTRIDE] + (ins[`M_BASE_KV] ? h_sd : 21'd0);
+                            m_base   <= ins[`M_BASE] + p_mul + (ins[`M_BASE_KV] ? h_sd : 21'd0);
                             m_rows   <= ins[`M_RFP] ? (pos + ins[`M_ROWS]) : ins[`M_ROWS];
                             m_rwords <= ins[`M_RWFP] ? ((pos + 16'd4) >> 2) : ins[`M_RWORDS];
                             m_ncols  <= ins[`M_RWFP] ? (pos[13:0] + 14'd1) : 14'd0;
@@ -195,8 +202,7 @@ module ctrl #(
                         OP_DMA: begin
                             d_start <= 1'b1; unit <= 2'd3;
                             d_mode  <= ins[`D_MODE];
-                            d_addr  <= ins[`D_BASE] + pos * ins[`D_PSTRIDE] + tok * ins[`D_TSTRIDE]
-                                       + (ins[`D_BASE_KV] ? h_sd : 21'd0);
+                            d_addr  <= ins[`D_BASE] + p_mul + t_mul + (ins[`D_BASE_KV] ? h_sd : 21'd0);
                             d_local <= ins[`D_LOCAL] + (ins[`D_LOCAL_H] ?
                                        (((ins[`D_MODE] == DMA_XROW) || (ins[`D_MODE] == DMA_SCATTER)) ? {1'b0, h_xb} : {1'b0, h_scr}) : 14'd0);
                             d_n     <= ins[`D_NFP] ? (pos[13:0] + ins[`D_N]) : ins[`D_N];
@@ -222,12 +228,14 @@ module ctrl #(
                     end else begin
                         tok <= samp; tok_valid <= 1'b1; tok_out <= samp;
                         emitted <= emitted + 1'b1;
-                        if (emitted + 16'd1 >= ngen) st <= S_STOP;
+                        if (emitted + 16'd1 >= ngen) st <= S_STOPW;
                         else begin pos <= pos + 1'b1; pc <= 0; st <= S_FETCH; end
                     end
                 end
                 S_ENDTOK:  st <= S_ENDTOK2;
                 S_ENDTOK2: begin tok <= pr_rdata; pos <= pos + 1'b1; pc <= 0; st <= S_FETCH; end
+                // two idle cycles so host_if has sent the token's high byte
+                S_STOPW: st <= S_STOP;
                 S_STOP: begin
                     tok_valid <= 1'b1; tok_out <= 16'hFFFF; running <= 1'b0; st <= S_IDLE;
                 end

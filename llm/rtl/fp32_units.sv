@@ -300,7 +300,7 @@ module fp32_ftoi8 (
     wire [7:0]  e = v[30:23];
     wire [23:0] M = {1'b1, v[22:0]};
     wire [2:0]  k = e[2:0] + 3'd2;                    // e - 126 for e in [126, 133]
-    wire [7:0]  ip = M[23:16] >> (3'd7 - k);           // = M >> (24 - k), integer part
+    wire [7:0]  ip = M[23:16] >> (4'd8 - {1'b0, k});    // = M >> (24 - k), integer part
     wire        hb = M[5'd23 - {2'b00, k}];            // the 0.5 bit
     wire [22:0] lo = M[22:0] & ~(23'h7FFFFF << (5'd23 - {2'b00, k}));
     wire        st = |lo;                              // bits below 0.5

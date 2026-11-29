@@ -35,7 +35,7 @@ quantization, fp16 matmuls); `master_dtype="float16"` reproduces the fp16
 rounding of the master weights, the arithmetic here stays exact.
 
 CLI:
-    llm/.venv/bin/python llm/models/bitnet.py large --generate "The capital of France is"
+    llm/.venv/bin/python llm/models/bitnet.py large --stats --generate "The capital of France is"
     llm/.venv/bin/python llm/models/bitnet.py large --ppl tinystories wikitext2 --max-seqs 8
 """
 import argparse
@@ -50,7 +50,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import llama2c  # noqa: E402
-from llama2c import KVCache, causal_attention, rmsnorm, softmax  # noqa: E402,F401
+from llama2c import KVCache, causal_attention, rmsnorm  # noqa: E402
 from quant import QTensor, WeightQuant, linear, quantize_weight  # noqa: E402
 
 CACHE = llama2c.CACHE
@@ -133,7 +133,8 @@ class Bitnet:
         self.embed = to_master(t("model.embed_tokens.weight"))          # (V, hidden)
         self.final_norm = to_master(t("model.norm.weight"))
         # lm_head is a plain nn.Linear tied to the embedding (full precision);
-        # optionally quantize it to model a low-bit classifier on the board
+        # optionally quantize the tied table to model a low-bit classifier on the
+        # board (stored once: the embedding lookup then reads the same rows)
         self.lm_head = self.embed if lm_head is None else quantize_weight(self.embed, lm_head)
         self.act_bits_head = None if lm_head is None else 8
         self.layers = []
@@ -155,9 +156,18 @@ class Bitnet:
         self.inv_freq_rel_err = float(np.max(np.abs(self.inv_freq - exact) / exact))
 
     def ternary_stats(self):
-        """Fraction of zero weights per projection type (for zero-skipping estimates)."""
-        z = {k: np.mean([np.mean(L[k].q == 0) for L in self.layers]) for k in PROJ}
-        return {k: float(v) for k, v in z.items()}
+        """Zero fraction and absmean-scale range per projection type, and the
+        zero fraction over all ternary weights (for zero-skipping estimates)."""
+        out, zeros, total = {}, 0, 0
+        for k in PROJ:
+            z = [float(np.mean(L[k].q == 0)) for L in self.layers]
+            s = [float(L[k].scale[0, 0]) for L in self.layers]
+            out[k] = dict(zero_frac=round(float(np.mean(z)), 4),
+                          scale_range=(round(min(s), 5), round(max(s), 5)))
+            zeros += sum(int(np.sum(L[k].q == 0)) for L in self.layers)
+            total += sum(L[k].q.size for L in self.layers)
+        out["all"] = round(zeros / total, 4)
+        return out
 
     def new_cache(self, max_len, batch=1):
         return KVCache(self.cfg, max_len, batch, self.kv_bits)
@@ -177,7 +187,8 @@ class Bitnet:
         tokens = np.asarray(tokens)
         B, T = tokens.shape
         H, hd, eps = cfg.n_heads, cfg.head_size, cfg.rms_eps
-        x = self.embed[tokens]
+        x = (self.lm_head.dequant(rows=tokens) if isinstance(self.lm_head, QTensor)
+             else self.embed[tokens])
         pos = np.arange(pos0, pos0 + T)
         S = pos0 + T
         mask = np.arange(S)[None, :] > pos[:, None]
@@ -300,6 +311,7 @@ def main():
     ap.add_argument("--master-dtype", choices=["float32", "float16"], default="float32")
     ap.add_argument("--lm-head", choices=["fp32", "int8", "int4g64"], default="fp32")
     ap.add_argument("--kv8", action="store_true", help="int8 KV cache")
+    ap.add_argument("--stats", action="store_true", help="print ternary zero fractions / scales")
     ap.add_argument("--json", help="append results to this JSON-lines file")
     args = ap.parse_args()
 
@@ -308,6 +320,8 @@ def main():
     model = Bitnet(args.model, args.master_dtype, head, kv_bits=8 if args.kv8 else None)
     print(f"loaded {model.name} in {time.time() - t0:.0f} s: {model.cfg}", file=sys.stderr)
     sp = sp_tokenizer()
+    if args.stats:
+        print(json.dumps(model.ternary_stats(), indent=1))
     if args.generate is not None:
         out = model.generate([BOS] + sp.encode(args.generate), args.steps)
         print(repr(sp.decode(out[1:])))
