@@ -24,10 +24,11 @@ the chip feeds its own sampled token back.
 
 ## Levers, in order of payoff for the 3B
 
-1. **More tokens per weight pass.** Prompt prefill and speculative
-   verification process K positions per stream of the weights: the 3B's
-   per-pass cost is fixed by the link, so K positions cost the same as one.
-   Needs K activation vectors on chip (or in SDRAM) per weight row.
+1. **More tokens per weight pass** - done. Prompt prefill (on the board:
+   BitNet-large's 6-token prompt in 206 s instead of 1078 s, the 3B's in one
+   889 s pass) and speculative verification (on the board, bit-exact: 2.4-2.8x
+   fewer passes with good drafts). Per-position state lives in SDRAM slots;
+   every weight chunk is re-read from the ring once per position.
 2. **A faster weight store.** A microSD card in SD 4-bit mode (~20 MB/s)
    would be ~25x the USB link; the slot is empty today (docs/link.md).
 3. **Fewer bits on the wire.** Already base-3 (1.6 bit/weight); entropy of

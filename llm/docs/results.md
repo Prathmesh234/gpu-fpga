@@ -21,6 +21,18 @@ token after **206 s with kmax 8** (one pass over the weights) instead of
 "The capital of France is the capital of the country," (6 tokens, 1235 s;
 the first 4 checked against the bit-exact reference).
 
+**Speculative verification** (drafts checked in one weight pass, the chip
+accepts the prefix that matches its own argmax; output identical to plain
+decoding): tiny streamed model, 16 tokens with kmax 4 -
+
+| drafts | weight passes | ring words streamed |
+|--------|---------------|---------------------|
+| none   | 17 | 109,712 |
+| half right (2 of 3) | 7 | 45,872 |
+| oracle | 6 | 39,200 |
+
+all bit-exact on the board.
+
 stories260K: "Once upon a time, there was a little girl named Lily. She loved to
 play outside in the park. One day, she saw a big, red ball."
 
