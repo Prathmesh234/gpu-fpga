@@ -12,6 +12,7 @@ pins 69/70. It runs at USB high speed.
 | host->FPGA @ 8M (libusb) | 784 KB/s lossless, unpaced 64 KB writes (100% of the real 7.84M line) |
 | **host->FPGA @ 12.9M**   | **1290 KB/s, lossless over 300 MB** (receiver at 54 MHz, 4.2 clocks/bit) |
 | FPGA->host @ 8M          | drops if bursty; lossless at ~72 KB/s (1 byte / 1000 clk @ 72 MHz) |
+| FPGA->host @ 12.9M       | still the bridge's limit, rate-matched or not: lossless at 1 byte / 1000 clk @ 54 MHz (54 KB/s); gaps of 200, 60, 20, 0 clk lose bytes |
 | round trip (1 byte)      | 1.1 ms min, 6.0 ms median |
 
 ## What the bridge really sends (rtl/baudmeter_top.sv, host/baudmeter.py)
