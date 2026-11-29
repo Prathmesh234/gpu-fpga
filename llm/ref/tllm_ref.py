@@ -187,11 +187,13 @@ class Machine:
         kmax = 1
         self.runs = 0
         while True:
+            run_drafts = list(drafts(seq)) if (drafts and pos >= plen) else []   # asked once per run
+
             def plan(kmax):
                 if pos < plen:
                     b = min(kmax, plen - pos)
                     return b, seq[pos:pos + b], []
-                d = list(drafts(seq))[:kmax - 1] if drafts else []
+                d = run_drafts[:kmax - 1]
                 return 1 + len(d), [seq[pos]] + d, d
             batch, run_toks, dr = plan(kmax)
             self.best = [None] * max(batch, 1)

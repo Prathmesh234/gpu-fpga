@@ -38,6 +38,14 @@ module host_if (
     output reg  [9:0]  pr_waddr,
     output reg  [15:0] pr_wdata,
 
+    // speculative verification
+    output reg         spec_en,
+    output reg         dr_we,
+    output reg  [2:0]  dr_waddr,
+    output reg  [15:0] dr_wdata,
+    output reg         dr_valid,
+    output reg  [3:0]  dr_nd,
+
     // ring configuration / fill level
     output reg  [20:0] ring_base,
     output reg  [4:0]  ring_lg,
@@ -57,7 +65,8 @@ module host_if (
     output wire        busy
 );
     localparam H_CMD = 4'd0, H_ARGS = 4'd1, H_WDATA = 4'd2, H_IMEM = 4'd3, H_PROMPT = 4'd4,
-               H_SUM = 4'd6, H_RD = 4'd7, H_RDWAIT = 4'd8, H_WDRAIN = 4'd9, H_TDATA = 4'd10;
+               H_SUM = 4'd6, H_RD = 4'd7, H_RDWAIT = 4'd8, H_WDRAIN = 4'd9, H_TDATA = 4'd10,
+               H_DRAFT = 4'd11;
     reg [3:0]   hs;
     reg [7:0]   hcmd;
     reg [2:0]   hai, nargs;
@@ -116,11 +125,11 @@ module host_if (
 
     always @(posedge clk) begin
         tx_v <= 1'b0; wf_v <= 1'b0; im_we <= 4'd0; pr_we <= 1'b0; run_start <= 1'b0;
-        mq_v <= 1'b0; mq_pop <= 1'b0; tb_v <= 1'b0; ring_reset <= 1'b0;
+        mq_v <= 1'b0; mq_pop <= 1'b0; tb_v <= 1'b0; ring_reset <= 1'b0; dr_we <= 1'b0; dr_valid <= 1'b0;
         if (rst) begin
             hs <= H_CMD; rep_n <= 0; msg_hi_pend <= 1'b0; cr_pend <= 1'b0; sd_valid <= 1'b0; stats_pend <= 1'b0;
             w_left <= 0; w_issued <= 1'b0; ring_written <= 0; ring_base <= 21'd0; ring_lg <= 5'd8;
-            w_reserved <= 11'd0;
+            w_reserved <= 11'd0; spec_en <= 1'b0;
         end else begin
             // ---------------- messages in ----------------
             if (tok_valid) begin
@@ -174,6 +183,7 @@ module host_if (
                         "W", "C", "R": begin nargs <= 3'd6; hs <= H_ARGS; end
                         "T", "Q", "G": begin nargs <= 3'd4; hs <= H_ARGS; end
                         "I": begin nargs <= 3'd2; hs <= H_ARGS; end
+                        "V", "D": begin nargs <= 3'd1; hs <= H_ARGS; end
                         default: ;
                     endcase
                 end
@@ -213,6 +223,14 @@ module host_if (
                                 ring_written <= 0; ring_reset <= 1'b1;
                                 rep <= {56'd0, 8'h71}; rep_n <= 5'd1;           // 'q'
                                 hs <= H_CMD;
+                            end
+                            "V": begin                                     // speculative mode on/off
+                                spec_en <= rxd[0]; rep <= {56'd0, 8'h76}; rep_n <= 5'd1; hs <= H_CMD;
+                            end
+                            "D": begin                                     // n drafts follow (2 bytes each)
+                                dr_nd <= rxd[3:0]; left <= {20'd0, rxd[3:0]}; dr_waddr <= 3'd7;
+                                if (rxd[3:0] == 0) begin dr_valid <= 1'b1; hs <= H_CMD; end
+                                else hs <= H_DRAFT;
                             end
                             "I": begin
                                 left <= {8'd0, rxd, hargs[47:40]}; im_waddr <= 10'h3FF;
@@ -254,6 +272,15 @@ module host_if (
                     end
                 end
                 // instruction bytes, little endian: 4 lanes of 32 bits
+                H_DRAFT: if (rxv) begin
+                    acc <= {rxd, acc[31:8]};
+                    bi <= bi + 1'b1;
+                    if (bi[0]) begin
+                        dr_we <= 1'b1; dr_waddr <= dr_waddr + 1'b1; dr_wdata <= {rxd, acc[31:24]};
+                        left <= left - 1'b1;
+                        if (left == 1) begin dr_valid <= 1'b1; hs <= H_CMD; end
+                    end
+                end
                 H_IMEM: if (rxv) begin
                     acc <= {rxd, acc[31:8]};
                     bi <= bi + 1'b1;

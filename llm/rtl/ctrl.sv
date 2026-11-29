@@ -57,6 +57,14 @@ module ctrl #(
     output reg         m_ring,
     input  wire        m_done,
     input  wire [15:0] m_samp,
+    input  wire [31:0] m_samp_key,
+    // speculative verification: drafts from the host
+    input  wire        spec_en,
+    input  wire        dr_we,
+    input  wire [2:0]  dr_waddr,
+    input  wire [15:0] dr_wdata,
+    input  wire        dr_valid,        // a full set of drafts has been written
+    input  wire [3:0]  dr_nd,
     // DMA
     output reg         d_start,
     output reg  [3:0]  d_mode,
@@ -108,6 +116,19 @@ module ctrl #(
     reg        lk_rw;
     reg [20:0] ks_sd, k_sd;     // K*ks_sd: the position's slot
     wire [15:0] pe = pos + K;   // effective position
+    // drafts and per-position predictions (KMAX <= 8)
+    reg [15:0] draft [0:7];
+    reg [3:0]  nd, nd_run;
+    reg        draft_ok;
+    reg [31:0] bkey [0:7];
+    reg [15:0] bidx [0:7];
+    reg [7:0]  bv;
+    reg [15:0] h_arg;           // H*hs_scr for argmax row offsets (16 bits)
+    reg [3:0]  acc;
+    reg [3:0]  emi;
+    always @(posedge clk) begin
+        if (dr_we) draft[dr_waddr] <= dr_wdata;
+    end
     assign d_pos = pe;
     always @(posedge clk) begin
         h_scr   <= H[12:0] * hs_scr;
@@ -116,6 +137,7 @@ module ctrl #(
         l_prod  <= L[12:0] * ls_sd;
         h_sd    <= hk_prod + l_prod;
         k_sd    <= K[12:0] * ks_sd;
+        h_arg   <= H * {3'b000, hs_scr};
     end
     wire [15:0] left_in_prompt = plen - pos;
     wire [15:0] batch_for = (pos < plen) ? ((kmax < left_in_prompt) ? kmax : left_in_prompt) : 16'd1;
@@ -128,10 +150,11 @@ module ctrl #(
     wire [3:0] sidx_a = (op == OP_VOP) ? ins[`V_S] : (op == OP_MXU) ? ins[`M_SCALE] : ins[`D_SREG];
     wire [3:0] sidx_b = (op == OP_VOP) ? ins[`V_T] : ins[`M_RSCALE];
 
-    localparam S_IDLE = 4'd0, S_TOK0 = 4'd1, S_TOK0B = 4'd2, S_FETCH = 4'd3, S_FETCH2 = 4'd4,
-               S_ADDR = 4'd5, S_ISSUE = 4'd6, S_WAIT = 4'd7, S_END = 4'd8, S_ENDTOK = 4'd9,
-               S_ENDTOK2 = 4'd10, S_STOP = 4'd11, S_STOPW = 4'd12, S_PREP = 4'd13;
-    reg [3:0] st;
+    localparam S_IDLE = 5'd0, S_TOK0 = 5'd1, S_TOK0B = 5'd2, S_FETCH = 5'd3, S_FETCH2 = 5'd4,
+               S_ADDR = 5'd5, S_ISSUE = 5'd6, S_WAIT = 5'd7, S_END = 5'd8, S_ENDTOK = 5'd9,
+               S_ENDTOK2 = 5'd10, S_STOP = 5'd11, S_STOPW = 5'd12, S_PREP = 5'd13,
+               S_WAITD = 5'd14, S_ACC = 5'd15, S_EMIT = 5'd16, S_NEXT = 5'd17;
+    reg [4:0] st;
     integer i;
 
     // advance the pc, honouring an active head loop
@@ -170,7 +193,9 @@ module ctrl #(
     always @(posedge clk) begin
         v_start <= 1'b0; m_start <= 1'b0; d_start <= 1'b0; tok_valid <= 1'b0;
         ring_mark <= 1'b0; ring_rewind <= 1'b0;
+        if (dr_valid) begin draft_ok <= 1'b1; nd <= dr_nd; end
         if (rst) begin
+            draft_ok <= 1'b0; nd <= 4'd0; bv <= 8'd0;
             in_loopk <= 1'b0; K <= 0; kmax <= 16'd1; batch <= 16'd1; ks_sd <= 0;
             st <= S_IDLE; running <= 1'b0; unit <= 2'd0; in_loop <= 1'b0; H <= 0;
             in_loopl <= 1'b0; L <= 0; ls_sd <= 0;
@@ -190,6 +215,7 @@ module ctrl #(
                     cyc_total <= 0; cyc_vpu <= 0; cyc_mxu <= 0; cyc_dma <= 0;
                     in_loop <= 1'b0; H <= 0; in_loopl <= 1'b0; L <= 0;
                     in_loopk <= 1'b0; kmax <= 16'd1; batch <= 16'd1; K <= 16'd0;
+                    bv <= 8'd0; draft_ok <= 1'b0; nd_run <= 4'd0;
                     pr_raddr <= 0; st <= S_TOK0;
                 end
                 S_TOK0:  st <= S_TOK0B;
@@ -222,14 +248,18 @@ module ctrl #(
                             // first instruction of the program: fixes this run's batch
                             kmax  <= (ins[`K_KMAX] == 0) ? 16'd1 : ins[`K_KMAX];
                             batch <= (pos < plen) ? (((ins[`K_KMAX] == 0 ? 16'd1 : ins[`K_KMAX]) < left_in_prompt)
-                                                     ? (ins[`K_KMAX] == 0 ? 16'd1 : ins[`K_KMAX]) : left_in_prompt) : 16'd1;
+                                                     ? (ins[`K_KMAX] == 0 ? 16'd1 : ins[`K_KMAX]) : left_in_prompt)
+                                                  : (16'd1 + {12'd0, nd_run});
                             K     <= ((pos < plen) ? (((ins[`K_KMAX] == 0 ? 16'd1 : ins[`K_KMAX]) < left_in_prompt)
-                                                     ? (ins[`K_KMAX] == 0 ? 16'd1 : ins[`K_KMAX]) : left_in_prompt) : 16'd1) - 16'd1;
+                                                     ? (ins[`K_KMAX] == 0 ? 16'd1 : ins[`K_KMAX]) : left_in_prompt)
+                                                  : (16'd1 + {12'd0, nd_run})) - 16'd1;
                             advance();
                         end
                         OP_LOOPK: begin
                             in_loopk <= (ins[`L_LEN] != 0);
-                            K <= 16'd0; lk_rw <= ins[`L_RW];
+                            // pred: start at the first position whose next token matters
+                            K <= (ins[`L_PRED] && pos < plen) ? (plen - 16'd1 - pos) : 16'd0;
+                            lk_rw <= ins[`L_RW];
                             lk_start <= pc + 1'b1; lk_end <= pc + ins[`L_LEN];
                             ring_mark <= 1'b1;
                             pc <= pc + 1'b1; st <= S_FETCH;
@@ -294,7 +324,14 @@ module ctrl #(
                 S_WAIT: begin
                     if ((unit == 2'd1 && v_done) || (unit == 2'd2 && m_done) || (unit == 2'd3 && d_done)) begin
                         if (unit == 2'd1 && ins[`V_R] != 0) sreg[ins[`V_R]] <= v_r;
-                        if (unit == 2'd2 && ins[`M_ARGMAX]) samp <= m_samp;
+                        if (unit == 2'd2 && ins[`M_ARGMAX]) begin
+                            // per-position best, first maximum in row order wins
+                            if (!bv[K[2:0]] || m_samp_key > bkey[K[2:0]]) begin
+                                bkey[K[2:0]] <= m_samp_key;
+                                bidx[K[2:0]] <= m_samp + (ins[`M_HEAD_H] ? h_arg : 16'd0);
+                                bv[K[2:0]] <= 1'b1;
+                            end
+                        end
                         unit <= 2'd0;
                         advance();
                     end
@@ -303,16 +340,47 @@ module ctrl #(
                     in_loop <= 1'b0; H <= 0; in_loopl <= 1'b0; L <= 0; in_loopk <= 1'b0;
                     if ((pos + batch) < plen) begin
                         pr_raddr <= pos[PR_AW-1:0] + batch[PR_AW-1:0]; st <= S_ENDTOK;
+                    end else if (pos < plen) begin
+                        // this batch finished the prompt: its last position predicts
+                        samp <= bidx[batch[2:0] - 3'd1]; acc <= 4'd0; nd_run <= 4'd0; emi <= 4'd0;
+                        st <= S_EMIT;
                     end else begin
-                        tok <= samp; tok_valid <= 1'b1; tok_out <= samp;
-                        emitted <= emitted + 1'b1;
-                        if (emitted + 16'd1 >= ngen) st <= S_STOPW;
-                        else begin pos <= pos + batch; batch <= 16'd1; K <= 16'd0; pc <= 0; st <= S_FETCH; end
+                        acc <= 4'd0; emi <= 4'd0; st <= S_ACC;
                     end
+                end
+                // count the drafts that equal the chip's own prediction one position earlier
+                S_ACC: begin
+                    if (acc < nd_run && ({12'd0, acc} + 16'd1 < batch) && bidx[acc[2:0]] == draft[acc[2:0]]) acc <= acc + 4'd1;
+                    else begin samp <= bidx[acc[2:0]]; emi <= 4'd0; st <= S_EMIT; end
+                end
+                // emit the accepted drafts, then the prediction after them
+                S_EMIT: begin
+                    tok_valid <= 1'b1;
+                    tok_out <= (emi < acc) ? draft[emi[2:0]] : samp;
+                    emitted <= emitted + 1'b1;
+                    if (emi == acc) st <= S_NEXT;
+                    else emi <= emi + 4'd1;
+                end
+                S_NEXT: begin
+                    tok <= samp; bv <= 8'd0;
+                    // speculative mode: mark the end of this run's tokens so the host
+                    // knows how many drafts were accepted before choosing new ones
+                    if (spec_en) begin tok_valid <= 1'b1; tok_out <= 16'hFFFE; end
+                    if (emitted >= ngen) st <= S_STOPW;
+                    else begin
+                        pos <= (pos < plen) ? (pos + batch) : (pos + {12'd0, acc} + 16'd1);
+                        batch <= 16'd1; K <= 16'd0; pc <= 0;
+                        st <= spec_en ? S_WAITD : S_FETCH;
+                    end
+                end
+                // generation with drafts: wait for the host's drafts for this run
+                S_WAITD: if (draft_ok) begin
+                    draft_ok <= 1'b0; nd_run <= nd;
+                    st <= S_FETCH;
                 end
                 S_ENDTOK:  st <= S_ENDTOK2;
                 S_ENDTOK2: begin
-                    tok <= pr_rdata; pos <= pos + batch; pc <= 0; st <= S_FETCH;
+                    tok <= pr_rdata; pos <= pos + batch; pc <= 0; st <= S_FETCH; bv <= 8'd0;
                     // next run's batch (programs without SETK keep 1)
                     batch <= ((kmax < (plen - pos - batch)) ? kmax : (plen - pos - batch));
                     K <= ((kmax < (plen - pos - batch)) ? kmax : (plen - pos - batch)) - 16'd1;

@@ -36,11 +36,15 @@ module tb;
       rb[nrb] = b; nrb = nrb + 1;
     end
   end
-  integer ntok = 0, credit_k = 0, done_flag = 0, mi = 1;   // byte 0 is the 'q' reply
+`ifndef RAWB
+`define RAWB 1
+`endif
+  integer ntok = 0, credit_k = 0, done_flag = 0, mi = `RAWB;   // raw reply bytes first ('q', and 'v' in spec tests)
   reg [15:0] toks [0:255];
   always @(nrb) begin
     while (mi + 1 < nrb) begin
       if ({rb[mi+1], rb[mi]} == 16'hFFFF) done_flag = 1;
+      else if ({rb[mi+1], rb[mi]} == 16'hFFFE) ;             // end of a speculative run
       else if (rb[mi+1][7]) credit_k = {rb[mi+1][5:0], rb[mi]};
       else begin toks[ntok] = {rb[mi+1], rb[mi]}; ntok = ntok + 1;
                  $display("[%0t] token %0d = %0d", $time, ntok, {rb[mi+1], rb[mi]}); $fflush; end
@@ -63,6 +67,11 @@ module tb;
     while (!$feof(fd)) begin
       rc = $fscanf(fd, "%h %h\n", nwords, len);
       if (rc != 2) break;
+      if (nwords == 24'hffffff) begin
+        // host waits for the chip's tokens before choosing the next drafts
+        wait (ntok >= len);
+        continue;
+      end
       // flow control: never more than RING words ahead of what was consumed
       if (nwords > 0) begin
         while (sent_words + nwords > credit_k * 4096 + RING) @(negedge clk);
@@ -79,7 +88,7 @@ module tb;
       err = err + 1; $display("token %0d: got %0d exp %0d", k, toks[k], expv[1+k]);
     end
     $display("%0d tokens, %0d errors, last credit %0d, sdram model errs %0d", ntok, err, credit_k, mem.errors);
-    if (err == 0 && ntok == ngen && mem.errors == 0) $display("PASS"); else $display("FAIL");
+    if (err == 0 && ntok >= ngen && mem.errors == 0) $display("PASS"); else $display("FAIL");
     $finish;
   end
   integer tfd; initial tfd = $fopen("build/ring_t/rtl_trace.txt", "w");

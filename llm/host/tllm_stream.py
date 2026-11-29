@@ -82,6 +82,17 @@ class StreamPlan:
             yield from self.tail
 
 
+def lookup_drafts(seq, k, nmax=4):
+    """Prompt-lookup drafting: find the latest earlier occurrence of the last
+    n tokens (n = nmax..1) and propose the k tokens that followed it."""
+    for n in range(min(nmax, len(seq) - 1), 0, -1):
+        tail = seq[-n:]
+        for i in range(len(seq) - n - 1, -1, -1):
+            if seq[i:i + n] == tail:
+                return seq[i + n:i + n + k]
+    return []
+
+
 class Board:
     def __init__(self):
         from ftdi_usb import UsbPort
@@ -91,6 +102,7 @@ class Board:
             raise RuntimeError("board not responding; is the TLLM bitstream loaded?")
         self.credit = 0           # ring words consumed (from credits)
         self.tokens = []
+        self.runs_done = 0        # 0xFFFE markers seen (speculative mode)
         self.done = False
         self.lock = threading.Condition()
 
@@ -104,6 +116,8 @@ class Board:
                 with self.lock:
                     if v == 0xFFFF:
                         self.done = True
+                    elif v == 0xFFFE:
+                        self.runs_done += 1
                     elif v & 0x8000:
                         k = v & 0x3FFF
                         # credits are k mod 2^14 in units of 4096 words
@@ -125,12 +139,14 @@ def main():
     seq = int(a[a.index("--seq") + 1]) if "--seq" in a else 64
     kmax = int(a[a.index("--kmax") + 1]) if "--kmax" in a else 1
     chunk = int(a[a.index("--chunk") + 1]) if "--chunk" in a else 512
+    spec = "--spec" in a                    # speculative verification with prompt-lookup drafts
+    lm_chunk = int(a[a.index("--lmchunk") + 1]) if "--lmchunk" in a else (512 if spec else None)
     ochunk = int(a[a.index("--ochunk") + 1]) if "--ochunk" in a else None
     import bitnet
     model = bitnet.Bitnet(which)
     sp = bitnet.sp_tokenizer()
     ptoks = [bitnet.BOS] + sp.encode(prompt)
-    prog = BitnetProgram(model, max_seq=seq, kmax=kmax, chunk=chunk, o_chunk=ochunk)
+    prog = BitnetProgram(model, max_seq=seq, kmax=kmax, chunk=chunk, o_chunk=ochunk, lm_chunk=lm_chunk)
     plan = StreamPlan(prog)
     print(f"layout: ring {prog.ring_size} words @ {prog.ring_base}, kv @ {prog.kv_base}, slots {prog.slots} x{kmax}, "
           f"scratch {prog.scratch_top}, xbuf {prog.xbuf_top}; wire bytes/token: "
@@ -149,6 +165,9 @@ def main():
     b.p.write(b"Q" + struct.pack("<I", prog.ring_base)[:3] + bytes([prog.ring_log2]))
     assert b.p.read_exact(1, 1.0) == b"q"
     margin = 8192
+    if spec:
+        b.p.write(b"V\x01")
+        assert b.p.read_exact(1, 1.0) == b"v"
     th = threading.Thread(target=b.reader, daemon=True)
     th.start()
     b.p.write(b"G" + struct.pack("<HH", len(ptoks), ngen) + struct.pack(f"<{len(ptoks)}H", *ptoks))
@@ -158,28 +177,49 @@ def main():
     sys.stdout.write(sp.decode(ptoks[1:]))
     sys.stdout.flush()
     pos, plen = 0, len(ptoks)
-    while pos < plen + ngen - 1:
-        batch = min(kmax, plen - pos) if pos < plen else 1      # same rule as the chip
-        if pos >= plen:
-            # the token for this position is the one the chip just sampled
+    runs = 0
+    while len(seq_toks) - plen < ngen:
+        drafts = []
+        if pos < plen:
+            batch = min(kmax, plen - pos)                      # same rule as the chip
+            run_toks = seq_toks[pos:pos + batch]
+        else:
+            # wait for the previous run's tokens (all of them, in speculative mode)
             with b.lock:
-                while len(b.tokens) < pos - plen + 1:
-                    b.lock.wait()
-                tok = b.tokens[pos - plen]
-            seq_toks.append(tok)
-            sys.stdout.write(sp.decode(seq_toks[1:])[len(sp.decode(seq_toks[1:-1])):])
+                if spec:
+                    while b.runs_done < runs - (1 if plen > kmax else 0) - (plen - 1) // kmax:
+                        b.lock.wait(0.5)
+                    pass
+                need = len(seq_toks) - plen + 1
+                while len(b.tokens) < need and not b.done:
+                    b.lock.wait(0.5)
+                new = b.tokens[len(seq_toks) - plen:]
+            if b.done and not new:
+                break
+            seq_toks += new
+            sys.stdout.write(sp.decode(seq_toks[1:])[len(sp.decode(seq_toks[1:-len(new)])):])
             sys.stdout.flush()
-        for seg in plan.segments(pos, seq_toks[pos:pos + batch], plen):
+            pos = len(seq_toks) - 1
+            if len(seq_toks) - plen >= ngen:
+                break
+            if spec:
+                drafts = lookup_drafts(seq_toks, kmax - 1)[:max(0, seq - len(seq_toks))]
+                b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
+            batch = 1 + len(drafts)
+            run_toks = [seq_toks[pos]] + drafts
+        for seg in plan.segments(pos, run_toks, plen):
             for n, cmd in seg.cmds:
                 with b.lock:
                     while sent + n > b.credit + prog.ring_size - margin:
                         b.lock.wait(0.5)
                 b.p.write(cmd)
                 sent += n
+        runs += 1
         el = time.time() - t0
-        print(f"\n[pos {pos}..{pos + batch - 1}: {sent * 4 / 1e6:.1f} MB of ring words sent, {el:.0f}s elapsed]",
-              file=sys.stderr)
-        pos += batch
+        print(f"\n[run {runs}: pos {pos}..{pos + batch - 1}{' drafts ' + str(drafts) if drafts else ''}: "
+              f"{sent * 4 / 1e6:.1f} MB of ring words sent, {el:.0f}s elapsed]", file=sys.stderr)
+        if pos < plen:
+            pos += batch
     with b.lock:
         while not b.done:
             b.lock.wait(1.0)

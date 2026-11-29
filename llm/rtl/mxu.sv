@@ -46,6 +46,7 @@ module mxu #(
     output reg         busy,
     output reg         done,
     output reg  [15:0] samp,
+    output reg  [31:0] samp_key,         // order-preserving key of the best row's value
 
     output reg         sd_valid,
     input  wire        sd_ready,
@@ -287,13 +288,15 @@ module mxu #(
     wire [31:0] key = po_y[31] ? ~po_y : (po_y | 32'h8000_0000);
     reg  [31:0] best_key;
     reg  [15:0] rows_done;
+    reg  [15:0] c_aoff;                  // argmax row-index offset (ring mode: rstride)
 
     always @(posedge clk) begin
         done <= 1'b0;
         if (rst) begin
             busy <= 1'b0; rows_done <= 0;
         end else if (start) begin
-            busy <= 1'b1; rows_done <= 0; best_key <= 32'd0; samp <= 16'd0;
+            busy <= 1'b1; rows_done <= 0; best_key <= 32'd0; samp <= 16'd0; samp_key <= 32'd0;
+            c_aoff <= ring ? rstride : 16'd0;
             c_rows <= rows; c_rowlen <= {1'b0, rwords} + hdr; c_rwords <= rwords;
             c_fmt <= fmt; c_hdr <= hdr; c_xscale <= xscale; c_rscale <= rscale;
             c_xbase <= xbase; c_out <= out; c_argmax <= argmax; c_accum <= accum;
@@ -305,7 +308,7 @@ module mxu #(
             if (row_v) begin
                 rows_done <= rows_done + 1'b1;
                 if (c_argmax && (rows_done == 0 || key > best_key)) begin
-                    best_key <= key; samp <= po_row;
+                    best_key <= key; samp <= po_row + c_aoff; samp_key <= key;
                 end
                 if (rows_done == c_rows - 1'b1) begin busy <= 1'b0; done <= 1'b1; end
             end

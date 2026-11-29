@@ -1,0 +1,80 @@
+"""Speculative-verification system test: the tiny BitNet-shaped model with a
+spec-capable program (kmax 4, chunked lm_head); drafts = 2 correct tokens + 1
+wrong one, so runs accept partially. Writes the host conversation for
+sim/tb_ring.sv: Q, V 1, G, then per run (W n = wait until n tokens arrived)
+D drafts + T commands.
+  python3 llm/sim/gen_spec_test.py [ngen]"""
+import os, struct, sys
+import numpy as np
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, here); sys.path.insert(0, os.path.join(here, "..", "ref"))
+import gen_ring_test as g
+from compile_bitnet import BitnetProgram, machine
+from compile_llama import image_to_array, quant_rows, pack_rows
+from vpu_ref import VpuRef
+
+ngen = int(sys.argv[1]) if len(sys.argv) > 1 else 8
+S, kmax, ring_lg = 24, 4, 13
+model = g.tiny_model()
+def build():
+    prog = BitnetProgram(model, max_seq=S, chunk=64, kmax=kmax, o_chunk=32, lm_chunk=20)
+    rng = np.random.default_rng(99)
+    q, sc = quant_rows(rng.normal(0, 1, size=(model.cfg.vocab_size, model.cfg.hidden)).astype(np.float32), prog.cls_fmt)
+    prog.cls_words, _ = pack_rows(q, prog.cls_fmt, sc)
+    prog.ring_size = 1 << ring_lg
+    return prog
+prompt = [1, 7, 20, 5, 9]
+truth = prompt + machine(build(), VpuRef()).run(prompt, ngen + 4)
+log = []
+def drafts(seq):
+    d = (truth[len(seq):len(seq) + 2] + [0])[:max(0, S - len(seq))]
+    log.append((len(seq), d))
+    return d
+prog = build()
+m = machine(prog, VpuRef())
+toks = m.run(prompt, ngen, drafts=drafts)
+assert toks == truth[len(prompt):len(prompt) + ngen], (toks, truth)
+out = os.path.join(here, "..", "build", "ring_t")
+os.makedirs(out, exist_ok=True)
+top = max(b + len(w) for b, w in prog.img.items())
+open(f"{out}/sdram.hex", "w").write("\n".join(f"{v:08x}" for v in image_to_array(prog.img, top)) + "\n")
+for lane in range(4):
+    open(f"{out}/imem{lane}.hex", "w").write("\n".join(f"{(p >> (32 * lane)) & 0xFFFFFFFF:08x}" for p in prog.prog) + "\n")
+recs = [("raw", b"Q" + struct.pack("<I", prog.ring_base)[:3] + bytes([ring_lg])),
+        ("raw", b"V\x01"),
+        ("raw", b"G" + struct.pack("<HH", len(prompt), ngen) + struct.pack(f"<{len(prompt)}H", *prompt))]
+# replay the protocol: prompt batches, then generation runs with the logged drafts
+pos, plen, seq, li = 0, len(prompt), list(prompt), 0
+while True:
+    if pos < plen:
+        b = min(kmax, plen - pos); rt = seq[pos:pos + b]
+    else:
+        if len(seq) - plen >= ngen: break
+        nlen, d = log[li]; li += 1
+        assert nlen == len(seq), (nlen, len(seq))
+        d = d[:kmax - 1]
+        recs.append(("wait", len(seq) - plen))
+        recs.append(("raw", b"D" + bytes([len(d)]) + struct.pack(f"<{len(d)}H", *d)))
+        b = 1 + len(d); rt = [seq[pos]] + d
+    for cmd in g.stream_commands(prog, prog.segments(pos, rt, plen)):
+        recs.append(("raw", cmd))
+    if pos + b < plen:
+        pos += b; continue
+    if pos < plen:
+        seq.append(truth[len(seq)]); pos += b
+    else:
+        acc = 0
+        while acc < len(d) and d[acc] == truth[len(seq) + acc]: acc += 1
+        seq += truth[len(seq):len(seq) + acc + 1]; pos += acc + 1
+with open(f"{out}/stream.hex", "w") as f:
+    for kind, r in recs:
+        if kind == "wait":
+            f.write(f"ffffff {r:06x}\n\n")
+            continue
+        nwords = (int.from_bytes(r[2:5], "little") * (5 if r[1] == 1 else 1)) if r[:1] == b"T" else 0
+        f.write(f"{nwords:06x} {len(r):06x}\n")
+        f.write(" ".join(f"{x:02x}" for x in r) + "\n")
+# the chip may emit a few tokens past ngen in its last run; expect the first ngen
+open(f"{out}/expect.hex", "w").write(f"{ngen:04x}\n" + "".join(f"{t:04x}\n" for t in toks))
+print(f"prompt {prompt} -> {toks}; {m.runs} runs (plain decoding would need {1 + ngen - 1 + 1}); "
+      f"{len(prog.prog)} instructions; {sum(1 for k, _ in recs if k == 'raw')} records")

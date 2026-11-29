@@ -73,7 +73,7 @@ class BitnetProgram:
         # chunk inside a LOOPK must fit in the ring: o_proj goes in row chunks
         self.OC = o_chunk or cfg.hidden
         assert cfg.hidden % self.OC == 0
-        self.LC = lm_chunk or cfg.vocab_size          # lm_head rows per ring-resident chunk
+        self.LC = lm_chunk                            # lm_head rows per chunk (None: one pass, last position only)
 
         # ---------------- resident SDRAM image ----------------
         sd = Alloc(1 << 21)
@@ -592,29 +592,37 @@ class BitnetProgram:
                 loop(isa.OP_LOOPK, 0, pos_k, rw=1)
             loop(isa.OP_LOOP, nch, chunk2)
         loop(isa.OP_LOOPL, nl, layer)
-        # final norm + lm_head for every position that predicts a token: the
-        # batch's last prompt position, or (generation) the current token and
-        # each draft. lm_head in ring-sized row chunks, argmax merged per
-        # position by the controller.
-        def fnorm():
+        if self.LC is None:
+            # final norm + lm_head for the batch's last position only (K = BATCH-1
+            # outside loops); the lm_head streams once, no rewind needed
             slot_load(SX, X, D, skip=1)
             rmsnorm(X, OUT, skip=1)
-            slot_store(SH, OUT, D, skip=1)
-        loop(isa.OP_LOOPK, 0, fnorm, rw=1, pred=1, skip=1)
-        LC = self.LC
-        nlc, rem = V // LC, V % LC
+            quant(OUT, D, X0, skip=1)
+            ring_mxu(V, self.cls_nw, 0, scale=4, rscale=0, fmt=self.cls_fmt, hdr=1, argmax=1, skip=1)
+        else:
+            # final norm + lm_head for every position that predicts a token: the
+            # batch's last prompt position, or (generation) the current token and
+            # each draft. lm_head in ring-sized row chunks, argmax merged per
+            # position by the controller.
+            def fnorm():
+                slot_load(SX, X, D, skip=1)
+                rmsnorm(X, OUT, skip=1)
+                slot_store(SH, OUT, D, skip=1)
+            loop(isa.OP_LOOPK, 0, fnorm, rw=1, pred=1, skip=1)
+            LC = self.LC
+            nlc, rem = V // LC, V % LC
 
-        def lm_pos(rows, off=0, head_h=0):
-            def pk():
-                slot_load(SH, OUT, D, skip=1)
-                quant(OUT, D, X0, skip=1)
-                E(isa.OP_MXU, base=RING, rows=rows, rwords=self.cls_nw, fmt=self.cls_fmt, hdr=1, scale=4,
-                  rscale=0, xbase=X0 // 16, out=0, argmax=1, head_h=head_h, rstride=off, skip=1)
-            return pk
-        seth(hs_scr=LC)
-        loop(isa.OP_LOOP, nlc, lambda: loop(isa.OP_LOOPK, 0, lm_pos(LC, 0, 1), rw=1, pred=1, skip=1), skip=1)
-        if rem:
-            loop(isa.OP_LOOPK, 0, lm_pos(rem, nlc * LC, 0), rw=1, pred=1, skip=1)
+            def lm_pos(rows, off=0, head_h=0):
+                def pk():
+                    slot_load(SH, OUT, D, skip=1)
+                    quant(OUT, D, X0, skip=1)
+                    E(isa.OP_MXU, base=RING, rows=rows, rwords=self.cls_nw, fmt=self.cls_fmt, hdr=1, scale=4,
+                      rscale=0, xbase=X0 // 16, out=0, argmax=1, head_h=head_h, rstride=off, skip=1)
+                return pk
+            seth(hs_scr=LC)
+            loop(isa.OP_LOOP, nlc, lambda: loop(isa.OP_LOOPK, 0, lm_pos(LC, 0, 1), rw=1, pred=1, skip=1), skip=1)
+            if rem:
+                loop(isa.OP_LOOPK, 0, lm_pos(rem, nlc * LC, 0), rw=1, pred=1, skip=1)
         E(isa.OP_END)
         assert len(P) <= 1024, len(P)
         self.prog = P
