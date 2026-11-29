@@ -43,6 +43,7 @@ would not help the 3B at all.
 | fewer bits per weight | measured, not worth it | an entropy coder would save at most 2.1% (docs/ablations/weight_entropy.md) |
 | classifier format | done | the best accuracy for +0.9% bytes (docs/ablations/classifier.md) |
 | **a faster weight store: microSD** | open, needs a card in the board's empty slot | SD 4-bit mode ~20 MB/s: ~15x the link, ~35 s per 3B pass |
+| a second channel over the bridge's JTAG interface | measured, not tried | the bridge runs JTAG at 6 MHz at most (0.75 MB/s raw; a bitstream load moves 0.33 MB/s); user logic could only receive it with `gowin_pack --jtag_as_gpio`, which leaves the FPGA unprogrammable until power-off - at best ~1.5x the link, and needs someone at the board to recover |
 | kmax 16 | not worth it yet | ~10% more tokens per pass at the measured acceptance |
 | longer context than 32 | open | the int8 KV cache fills the SDRAM; offloading old KV rows to the host costs ~3 s per token over the 54 KB/s return path, hidden behind a 549 s pass |
 

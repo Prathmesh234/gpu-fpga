@@ -26,6 +26,22 @@ class Board:
             raise RuntimeError(f"board not responding (got {r!r}); is the TLLM bitstream loaded?")
         set_spec_mode(self.p, False)      # resident models never use drafts
 
+    def read(self, addr, n):
+        """n SDRAM words from addr ('R'; ~54 KB/s - for tests and debugging).
+
+        In chunks of 16 words: bitstreams up to tllm54h lose reply bytes once
+        their 64-byte TX FIFO fills (host_if's registered tx_v lags the FIFO's
+        ready by a cycle), and a 16-word reply is exactly 64 bytes."""
+        out = []
+        for a in range(addr, addr + n, 16):
+            k = min(16, addr + n - a)
+            self.p.write(b"R" + struct.pack("<I", a)[:3] + struct.pack("<I", k)[:3])
+            r = self.p.read_exact(4 * k, 2.0)
+            if len(r) != 4 * k:
+                raise RuntimeError(f"read: {len(r)} of {4 * k} bytes")
+            out.append(np.frombuffer(r, dtype=np.uint32))
+        return np.concatenate(out)
+
     def checksum(self, addr, n):
         self.p.write(b"C" + struct.pack("<I", addr)[:3] + struct.pack("<I", n)[:3])
         r = self.p.read_exact(8, 5.0)

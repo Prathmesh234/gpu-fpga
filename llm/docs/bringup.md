@@ -21,10 +21,19 @@ Facts about the Tang Nano 20K and the open-source flow that cost time to find.
 
 - nextpnr prints "Max frequency" twice; the second (post-route) is the real
   one. DSP (multiplier) paths are not timed at all.
-- The chip runs at 54 MHz. A 72 MHz build passes post-route timing (117 MHz)
-  and its uploads checksum correctly, but the board computes wrong results
-  (the classifier's argmax comes back 0). Likely an untimed DSP path in the
-  fp32 multiplier; open.
+- The chip runs at 54 MHz. A 72 MHz build passes post-route timing (110 MHz)
+  but computes wrong results on the board. The on-board unit tests
+  (`scripts/board/unit_ops.py`) narrowed it down: every vector op, every MXU
+  format and the DMA are bit-exact at 72 MHz; only the VPU's *scalar*
+  operations (SMUL, SADD, SUM, SUMSQ) fail, intermittently (1-3 of 28 tests
+  per run, ~40% of SMUL/SADD trials), always in bit 29 - an operand exponent
+  off by 2^6 - and only when SCRATCH holds data from an earlier DMA load.
+  Writing a SETS value through the same register and SDRAM path is clean,
+  so the fault is in how the VPU selects and latches its scalar operands
+  (AND-OR muxes over scalar registers, SCRATCH read data and feedback paths).
+  nextpnr times all of it as passing, so the true path likely involves block
+  RAM read data or a DSP, which the flow does not time. Open; 67.5 MHz is
+  being tried as the next step.
 - Placement, not timing, is the binding limit: nextpnr finds no legal
   placement above ~87-88% of the LUT positions (LUT4 + ALU). A different
   placement seed (`SEED=2`) sometimes helps near the wall

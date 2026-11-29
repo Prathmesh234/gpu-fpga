@@ -19,6 +19,7 @@ make sim-spec       # any single test
 | `sim-fp32` | `tb/tb_fp32.sv` | `test_fp32.py` (runs iverilog itself) | add, mul, itof, ftoi8, exp, recip, rsqrt vs `tllm/arith/fp32.py` |
 | `sim-vpu` | `tb/tb_vpu.sv` | `test_vpu.py` (runs iverilog itself) | random VPU command streams vs `tllm/iss/vpu.py` |
 | `sim-baudmeter` | `tb/tb_baudmeter.sv` | (self-checking) | the bring-up baud meter at 10.0 and 12.9 Mbaud |
+| `sim-hostrd` | `tb/tb_hostrd.sv` | (self-checking) | the whole chip: 64 words written with `W`, read back with `R` through a full, realistically slow TX FIFO |
 | `sim-resident` | `tb/tb_tllm.sv` | `vectors/gen_sys_test.py` | the whole chip on stories260K: 3 tokens = the simulator's |
 | `sim-streamed` | `tb/tb_ring.sv` | `vectors/gen_ring_test.py` | the whole chip on the tiny streamed model, the host modelled byte by byte (Q, G, T commands, credits) |
 | `sim-prefill` | `tb/tb_ring.sv` | `gen_ring_test.py ... 3` | the same with 3 positions per weight pass |

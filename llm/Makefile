@@ -25,19 +25,19 @@ SIM       := build/sim
 # The streamed-model tests share build/ring_t/, so tests never run in parallel.
 .NOTPARALLEL:
 .PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system \
-        sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter \
+        sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd \
         sim-resident sim-streamed sim-prefill sim-spec sim-spec-split \
         isa bitstream flash board-test
 
 help:
 	@grep -E '^#   make' Makefile | sed 's/^#   //'
-	@echo; echo "RTL tests: $(filter sim-%,$(MAKEFILE_LIST:%=)) sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter"
+	@echo; echo "RTL tests: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd"
 	@echo "           sim-resident sim-streamed sim-prefill sim-spec sim-spec-split"
 
 test: test-python test-rtl
 test-quick: test-python rtl-units
 test-rtl: rtl-units rtl-system
-rtl-units: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-baudmeter sim-fp32 sim-vpu
+rtl-units: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-baudmeter sim-hostrd sim-fp32 sim-vpu
 rtl-system: sim-resident sim-streamed sim-prefill sim-spec sim-spec-split
 
 test-python:
@@ -77,6 +77,9 @@ _mxu:
 sim-baudmeter:                    # bit-rate meter used to measure the USB bridge
 	$(call rtl_test,tb_baudmeter,hw/bringup/baudmeter_top.sv hw/rtl/board/pll.sv,-DBIT_NS=100.0,baudmeter_10M)
 	$(call rtl_test,tb_baudmeter,hw/bringup/baudmeter_top.sv hw/rtl/board/pll.sv,-DBIT_NS=77.49,baudmeter_12M9)
+
+sim-hostrd:                       # host read-back ('R') with a full, slowly draining TX FIFO
+	$(call rtl_test,tb_hostrd,$(CHIP) $(SDRAM),,hostrd)
 
 sim-fp32:                         # fp32 units vs the bit-exact Python model (random + specials)
 	$(PY) hw/sim/test_fp32.py --n 200000 --runs 2
@@ -122,3 +125,4 @@ board-test:                       # every check compares the board with the bit-
 	$(PY) scripts/board/spec_smoke.py none
 	$(PY) scripts/board/spec_smoke.py half
 	$(PY) scripts/board/spec_smoke.py oracle
+	$(PY) scripts/board/unit_ops.py

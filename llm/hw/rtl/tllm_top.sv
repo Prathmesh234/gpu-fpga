@@ -56,10 +56,15 @@ module tllm_top #(
     wire [7:0] rxd; wire rxv;
     uart_rx_fast #(.CLK_HZ(CLK_HZ), .BAUD(BAUD)) u_rx (
         .clk(sclk), .rst(rst), .rx(uart_rx_in), .data(rxd), .valid(rxv), .frame_err());
-    wire [7:0] txq_d; wire txq_v; wire txq_r;
+    wire [7:0] txq_d; wire txq_v; wire txq_r; wire [7:0] txq_cnt;   // fifo_fwft count is AW+2 bits
+    // host_if's tx_v is registered: it acts on tx_room one cycle late, so a
+    // byte can still arrive after the FIFO reports full. tx_room keeps two
+    // slots spare instead of using wready (which lost every other byte of an
+    // 'R' reply once the FIFO filled).
+    wire txq_room = (txq_cnt <= 8'd61);
     wire [7:0] txf_d; wire txf_v, txf_r;
     fifo_fwft #(.W(8), .AW(6)) u_txf (.clk(sclk), .rst(rst), .wdata(txq_d), .wvalid(txq_v), .wready(txq_r),
-        .rdata(txf_d), .rvalid(txf_v), .rready(txf_r), .count());
+        .rdata(txf_d), .rvalid(txf_v), .rready(txf_r), .count(txq_cnt));
     tx_throttle #(.CLK_HZ(CLK_HZ), .BAUD(BAUD), .GAP(TX_GAP)) u_tx (
         .clk(sclk), .rst(rst), .in_data(txf_d), .in_valid(txf_v), .in_ready(txf_r), .tx(uart_tx_out));
 
@@ -236,7 +241,7 @@ module tllm_top #(
 
     host_if u_host (
         .clk(sclk), .rst(rst), .rxd(rxd), .rxv(rxv),
-        .tx_d(txq_d), .tx_v(txq_v), .tx_room(txq_r),
+        .tx_d(txq_d), .tx_v(txq_v), .tx_room(txq_room),
         .running(running), .tok_valid(tok_valid), .tok_out(tok_out),
         .credit_valid(credit_valid), .credit_msg(credit_msg),
         .run_start(run_start), .run_plen(run_plen), .run_ngen(run_ngen),
