@@ -28,6 +28,8 @@ int8 KV cache and integer attention. See quant.py for the arithmetic contract.
 
 CLI (greedy generation, like `./run model.bin -z tok.bin -t 0 -i "..."`):
     llm/.venv/bin/python llm/models/llama2c.py stories15M -i "Once upon a time"
+    llm/.venv/bin/python llm/models/llama2c.py stories15M --quant w8-kv8-ia --tokens
+(--quant takes a variant name from eval_ppl.VARIANTS; --tokens also prints ids.)
 """
 import argparse
 import os
@@ -466,14 +468,21 @@ def main():
     ap.add_argument("-z", "--tokenizer", help="tokenizer.bin (default: the model's)")
     ap.add_argument("-i", "--prompt", default="Once upon a time")
     ap.add_argument("-n", "--steps", type=int, default=256)
+    ap.add_argument("-q", "--quant", default="fp32", help="variant name from eval_ppl.VARIANTS")
+    ap.add_argument("--tokens", action="store_true", help="also print the token ids")
     args = ap.parse_args()
     if args.model in MODELS and not args.tokenizer:
         model, tok = load(args.model)
     else:
         model = Transformer.load(args.model)
         tok = Tokenizer(args.tokenizer, model.cfg.vocab_size)
+    if args.quant != "fp32":
+        from eval_ppl import VARIANTS
+        model = model.quantized(VARIANTS[args.quant][0])
     steps = min(args.steps, model.cfg.seq_len)
     seq = generate(model, tok.encode(args.prompt, bos=True), steps)
+    if args.tokens:
+        print(seq)
     print(tok.decode(seq))
 
 

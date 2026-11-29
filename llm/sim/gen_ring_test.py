@@ -53,17 +53,17 @@ def stream_commands(prog, words_list, chunk=200):
     out = []
     for arr, kind in words_list:
         arr = np.asarray(arr, dtype=np.uint32)
-        if kind == "t2" and len(arr) % 5 == 0:
-            # T2 words -> trits -> base-3 bytes, in chunks of 5k words
-            for i in range(0, len(arr), 5 * chunk):
-                w = arr[i:i + 5 * chunk]
-                codes = ((w[:, None] >> (2 * np.arange(16, dtype=np.uint32))) & 3).reshape(-1)
-                trits = np.where(codes == 1, 1, np.where(codes == 3, -1, 0))
-                out.append(b"T" + bytes([1]) + struct.pack("<I", len(w))[:3] + pack_base3(trits))
-        else:
-            for i in range(0, len(arr), chunk):
-                w = arr[i:i + chunk]
-                out.append(b"T" + bytes([0]) + struct.pack("<I", len(w))[:3] + w.tobytes())
+        n5 = (len(arr) // 5) * 5 if kind == "t2" else 0
+        # ternary: the multiple-of-5 part base-3 packed (16 bytes per 5 words)...
+        for i in range(0, n5, 5 * chunk):
+            w = arr[i:min(i + 5 * chunk, n5)]
+            codes = ((w[:, None] >> (2 * np.arange(16, dtype=np.uint32))) & 3).reshape(-1)
+            trits = np.where(codes == 1, 1, np.where(codes == 3, -1, 0))
+            out.append(b"T" + bytes([1]) + struct.pack("<I", len(w))[:3] + pack_base3(trits))
+        # ...the rest (and everything else) raw
+        for i in range(n5, len(arr), chunk):
+            w = arr[i:i + chunk]
+            out.append(b"T" + bytes([0]) + struct.pack("<I", len(w))[:3] + w.tobytes())
     return out
 
 

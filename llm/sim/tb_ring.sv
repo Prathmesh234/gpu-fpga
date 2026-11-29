@@ -53,7 +53,7 @@ module tb;
   localparam integer RING = 1 << `RING_LG;
   reg [15:0] expv [0:255];
   initial begin
-    $readmemh("build/ring_t/sdram.hex", mem.mem);
+    mem.zero(); $readmemh("build/ring_t/sdram.hex", mem.mem);
     $readmemh("build/ring_t/imem.hex", dut.imem);
     $readmemh("build/ring_t/expect.hex", expv);
     ngen = expv[0];
@@ -97,6 +97,16 @@ module tb;
   end
   always @(posedge clk) if (dut.u_ctrl.st == 4'd6 && (dut.u_ctrl.pc == 56 || dut.u_ctrl.pc == 70) && dut.u_ctrl.pos == 0)
     $display("[%0t] issue pc %0d H %0d: mxu writes so far %0d", $time, dut.u_ctrl.pc, dut.u_ctrl.H, nmw);
+  reg dumped2 = 0; integer dd; integer tfd2; initial tfd2 = $fopen("build/ring_t/rtl_ring.txt", "w");
+  always @(posedge clk) if (!dumped2 && dut.u_ctrl.st == 4'd6 && dut.u_ctrl.pc == 71 && dut.u_ctrl.pos == 0 && dut.u_ctrl.H == 0) begin
+    dumped2 = 1;
+    $write("RTL VT words:");
+    for (dd = 0; dd < 16; dd = dd + 1) $write(" %08x", mem.mem[528 + 80 + dd * 4]);
+    $display("");
+    for (dd = 0; dd < 1200; dd = dd + 1) $fdisplay(tfd2, "%08x", mem.mem[2048 + dd]);
+    $display("RTL VS[0]: %08x s4 %08x  XP word: %08x %08x %08x %08x", mem.mem[528 + 144], dut.u_ctrl.sreg[4],
+             dut.xb0[`XPW], dut.xb1[`XPW], dut.xb2[`XPW], dut.xb3[`XPW]);
+  end
   reg dumped = 0; integer qq;
   always @(posedge clk) if (!dumped && dut.u_ctrl.st == 4'd6 && dut.u_ctrl.pc == 72) begin
     dumped = 1;

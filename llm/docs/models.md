@@ -438,11 +438,14 @@ Hardware-relevant variants (large, TinyStories slice, 40,960 tokens):
 | reference (exact BitLinear, fp32 lm_head) | 14.501 | |
 | int8 KV cache (per position/head) | 14.508 | +0.05% |
 | lm_head int8/row (int8 activations into it; embedding lookup stays fp32) | 14.515 | +0.09% |
-| lm_head int4/g64 | __B_C4__ | __B_C4D__ |
-| master weights rounded to fp16 before ternarization (as the authors' fp16 eval) | __B_F16__ | __B_F16D__ |
+| lm_head int4/g64 | 14.643 | +0.98% |
+| master weights rounded to fp16 before ternarization (as the authors' fp16 eval) | 14.501 | 0 (identical) |
 
-So the board can keep the KV cache and the classifier in int8 at no cost.
-The ternary layers are exact by construction.
+So the board can keep the KV cache and the classifier in int8 at no cost
+(int4/g64 head: +1%). The ternary layers are exact by construction. The
+"fp32" checkpoint holds upcast fp16 values (every tensor round-trips through
+fp16 exactly), so it is really a 1.46 GB fp16 model stored as 2.9 GB. The
+authors' fp16 evaluation therefore sees the very same ternary weights.
 
 ## 6. Reproduce
 

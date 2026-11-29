@@ -44,44 +44,36 @@ class Packed:
         words = np.asarray(words, dtype=np.uint32)
         self.nwords = len(words)
         self.cmds = []
-        if kind == "t2" and len(words) % 5 == 0:
-            step = (CMD_WORDS // 5) * 5
-            for i in range(0, len(words), step):
-                w = words[i:i + step]
-                self.cmds.append((len(w), b"T\x01" + struct.pack("<I", len(w))[:3] + t2_to_base3(w)))
-        else:
-            for i in range(0, len(words), CMD_WORDS):
-                w = words[i:i + CMD_WORDS]
-                self.cmds.append((len(w), b"T\x00" + struct.pack("<I", len(w))[:3] + w.tobytes()))
+        n5 = (len(words) // 5) * 5 if kind == "t2" else 0
+        step = (CMD_WORDS // 5) * 5
+        for i in range(0, n5, step):                        # ternary, base-3 packed
+            w = words[i:min(i + step, n5)]
+            self.cmds.append((len(w), b"T\x01" + struct.pack("<I", len(w))[:3] + t2_to_base3(w)))
+        for i in range(n5, len(words), CMD_WORDS):          # remainder / raw segments
+            w = words[i:i + CMD_WORDS]
+            self.cmds.append((len(w), b"T\x00" + struct.pack("<I", len(w))[:3] + w.tobytes()))
         self.nbytes = sum(len(c) for _, c in self.cmds)
 
 
 class StreamPlan:
+    """Pre-encodes the position-independent part of the stream (all layers +
+    lm_head) once; per position only the embedding row is new."""
     def __init__(self, prog):
         self.prog = prog
         t0 = time.time()
-        C, D = prog.C, prog.D
-        nw = C * (D // 16)
-        self.layers = []
-        for e in prog.layers:
-            segs = [Packed(e["const"], "raw"), Packed(e["input"], "raw"), Packed(e["qkv"], "t2"),
-                    Packed(e["inner"], "raw"), Packed(e["o"], "t2"), Packed(e["post"], "raw")]
-            for c in range(prog.nch):
-                base = c * (2 * nw + C)
-                segs += [Packed(e["ffn"][base:base + 2 * nw], "t2"),
-                         Packed(e["ffn"][base + 2 * nw:base + 2 * nw + C], "raw")]
-            segs.append(Packed(e["down"], "t2"))
-            self.layers.append(segs)
-        self.tail = [Packed(prog.final_norm, "raw"), Packed(prog.cls_words, "raw")]
-        self.body_bytes = sum(s.nbytes for L in self.layers for s in L)
+        segs = prog.segments(pos=0, tok=0, plen=1)          # with the lm_head tail
+        self.emb_kind = segs[0][1]
+        n_tail = 2                                           # final norm, lm_head
+        self.body = [Packed(w, k) for w, k in segs[1:-n_tail]]
+        self.tail = [Packed(w, k) for w, k in segs[-n_tail:]]
+        self.body_bytes = sum(s.nbytes for s in self.body)
         self.tail_bytes = sum(s.nbytes for s in self.tail)
         print(f"stream encoded in {time.time() - t0:.0f}s: {self.body_bytes / 1e6:.1f} MB/token body + "
               f"{self.tail_bytes / 1e6:.1f} MB lm_head ({len(prog.prog)} instructions)")
 
     def segments(self, pos, tok, plen):
         yield Packed(self.prog.embed[tok].view(np.uint32), "raw")
-        for L in self.layers:
-            yield from L
+        yield from self.body
         if pos + 1 >= plen:
             yield from self.tail
 

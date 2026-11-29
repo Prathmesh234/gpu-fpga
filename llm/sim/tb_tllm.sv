@@ -41,7 +41,7 @@ module tb;
   reg [15:0] tv [0:4095];
   integer plen, ngen, k, err, t0;
   initial begin
-    $readmemh("build/sys_t/sdram.hex", mem.mem);
+    mem.zero(); $readmemh("build/sys_t/sdram.hex", mem.mem);
     $readmemh("build/sys_t/imem.hex", dut.imem);
     $readmemh("build/sys_t/test.hex", tv);
     plen = tv[0]; ngen = tv[1];

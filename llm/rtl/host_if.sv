@@ -92,6 +92,11 @@ module host_if (
     wire [8:0] w_burst = (w_left < {15'd0, w_room}) ? w_left[8:0] : w_room;
     reg        w_issued;                 // a write burst is waiting for the arbiter
     reg [8:0]  w_issued_len;
+    // FIFO words already promised to issued-but-not-finished bursts: a new
+    // burst may only use what is left over (else the FIFO underflows when the
+    // in-flight burst drains it first)
+    reg [10:0] w_reserved;
+    wire       w_pop = sd_wreq;
     assign busy = (w_left != 0) || sd_valid;
 
     // ---- ternary unpacker for 'T' mode 1 ----
@@ -114,6 +119,7 @@ module host_if (
         if (rst) begin
             hs <= H_CMD; rep_n <= 0; msg_hi_pend <= 1'b0; cr_pend <= 1'b0; sd_valid <= 1'b0;
             w_left <= 0; w_issued <= 1'b0; ring_written <= 0; ring_base <= 21'd0; ring_lg <= 5'd8;
+            w_reserved <= 11'd0;
         end else begin
             // ---------------- messages in ----------------
             if (tok_valid) begin
@@ -140,10 +146,18 @@ module host_if (
                     else w_addr <= w_addr + w_issued_len;
                 end
             end else if (!sd_valid && w_left != 0 && !reading) begin
-                if (wf_cnt >= {2'b0, w_burst}) begin
+                if (wf_cnt >= {2'b0, w_burst} + {2'b0, w_reserved}) begin
                     sd_valid <= 1'b1; sd_we <= 1'b1; sd_addr <= w_a; sd_len <= w_burst;
                     w_issued <= 1'b1; w_issued_len <= w_burst; w_left <= w_left - w_burst;
                 end
+            end
+            // reservation bookkeeping: + burst at issue, -1 per word the controller pops
+            if (!rst) begin
+                if (!sd_valid && w_left != 0 && !reading && !(sd_valid && sd_ready) &&
+                    (wf_cnt >= {2'b0, w_burst} + {2'b0, w_reserved}))
+                    w_reserved <= w_reserved + {2'b0, w_burst} - {10'd0, w_pop};
+                else
+                    w_reserved <= w_reserved - {10'd0, w_pop};
             end
             // ternary words into the FIFO
             if (tu_v) begin wf_d <= tu_w; wf_v <= 1'b1; end
