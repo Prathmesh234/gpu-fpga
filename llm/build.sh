@@ -18,7 +18,7 @@ yosys -q -l $out/$name.synth.log -p "
   $chp
   hierarchy -top $top
   synth_gowin -top $top -run begin:map_ram
-  memory_libmap -lib +/gowin/lutrams.txt -lib ../oss_build/gowin/brams_nodp.txt
+  memory_libmap -lib +/gowin/lutrams.txt -lib syn/brams_nodp.txt
   techmap -map +/gowin/lutrams_map.v -map +/gowin/brams_map.v
   synth_gowin -top $top -run map_ffram: -json $out/$name.json
   tee -q -o $out/$name.stat stat"

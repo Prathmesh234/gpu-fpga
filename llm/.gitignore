@@ -1,0 +1,6 @@
+# build outputs, Python venv, downloaded model weights
+build/
+.venv/
+models/cache/
+__pycache__/
+*.pyc
