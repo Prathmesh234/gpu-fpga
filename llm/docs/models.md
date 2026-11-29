@@ -21,7 +21,7 @@ Nothing here touches the board.
   The text stays fluent, but it is a different model.
 * **Post-training ternary destroys non-BitNet models** (ppl 986 / 26,159).
 * **8 MiB fit** (weights + int8 KV for 256 positions): stories260K at any
-  format (0.37 MB at int8). **stories15M only with vocabulary pruning**: the
+  format (0.40 MB at int8). **stories15M only with vocabulary pruning**: the
   classifier is 61% of its weights, and TinyStories uses only 13k of the 32k ids.
   Pruned to 4096 ids it fits entirely at int8 (8.21 MB of 8.39, with fp32 scale
   words). With the full vocabulary even all-int4 is 8.76 MB. Everything else
@@ -32,28 +32,28 @@ Nothing here touches the board.
   (large) to 805 MB (3B), so 4-20 minutes per token over the link. The exact
   numpy reference reproduces the published perplexity: the mean of our wikitext-2
   and C4 subsets is 12.78, equal to the README's 12.78. On the chip's formats the
-  int8 KV cache costs +0.05%, and the lm_head costs +0.09% at int8 and __B_ROW_D__ at
+  int8 KV cache costs +0.05%, and the lm_head costs +0.09% at int8 and +1.9% at
   int4/row. **These models need BOS at position 0** (an attention sink):
-  windows that start without it are 8x (large) to 65x (3B) worse in perplexity.
+  tokens before the first BOS have 7x (large) to 65x (3B) the perplexity of tokens after one.
 
 **Recommended format per model**
 
 | model | runs | weights | classifier = embedding | KV cache | footprint or traffic | measured cost vs fp32 |
 |---|---|---|---|---|---|---|
 | stories260K | on board | int8/row | int8/row (512 rows) | int8, per (pos, head) | 0.40 MB stored, 0.27 MB read/token | ppl +0.4%, top-1 97.1% |
-| **stories15M** | **on board** | int8/row | int8/row, **vocabulary pruned to the 4096 most frequent ids** | int8 | 8.21 MB stored of 8.39; 7.25 MB/token | ppl +0.45% (+0.04% from pruning); 0.6% of validation tokens unreachable; argmax == full-vocab model 99.8% |
+| **stories15M** | **on board** | int8/row | int8/row, **vocabulary pruned to the 4096 most frequent ids** | int8 | 8.21 MB stored of 8.39; 7.25 MB/token | ppl +0.45%; pruning makes 0.6% of validation tokens unreachable, argmax == full-vocab model on 99.8%, in-vocab ppl -0.15% |
 | stories15M, full vocab | stream | int8/row | int8/row | int8 | 15.4 MB/token, 20 s/token | ppl +0.45% |
 | stories42M | stream | int4/row GPTQ (or int8/row) | int8/row, pruned to 8192 | int8 | 17.1 MB/token, 22 s (int8: 29.7 MB, 38 s) | ppl +8.6% (int8: +0.4%) |
 | stories110M | stream | int4/row GPTQ | int8/row, pruned to 8192 | int8 | 49.2 MB/token, 63 s (int8: 91.7 MB, 118 s) | ppl +2.5% (int8: +0.2%) |
-| BitNet-large | stream | ternary/tensor (native, exact) | int4/row as on the chip (int8: +0.09%) | int8 | 195.0 MB/token, 250 s (int8 head: 219.6 MB, 282 s) | head int4/row __B_ROW_D__, KV int8 +0.05%, ternary layers exact |
+| BitNet-large | stream | ternary/tensor (native, exact) | int4/row as on the chip (int8: +0.09%) | int8 | 195.0 MB/token, 250 s (int8 head: 219.6 MB, 282 s) | head int4/row +1.9%, KV int8 +0.05%, ternary layers exact |
 
 Formats are the chip's (int8 activations per vector; int8/int4 per-row weights
 with fp32 row scales; ternary per tensor; int8 KV per (position, head); BitNet
 int4/row lm_head). Pruning at K=8192 for 42M/110M is the same vocabulary as the
-15M study (same tokenizer and data); on 42M it was measured to change ppl by
--0.09% with 100% argmax agreement. For the streamed models int8 is the
-"accuracy" choice and GPTQ int4 the "speed" choice: it cuts traffic about 1.7x for +2.5%
-(110M) to +8.6% (42M).
+15M study (same tokenizer and data). Measured on 42M, it changes in-vocab ppl by
+-0.02%, makes 0.16% of tokens unreachable, and keeps 100% argmax agreement.
+For the streamed models int8 is the "accuracy" choice and GPTQ int4 the "speed"
+choice: it cuts traffic 1.7-1.9x for +2.5% (110M) to +8.6% (42M).
 
 ## Files
 
@@ -626,11 +626,13 @@ Hardware-relevant variants (large, TinyStories slice, 40,960 tokens):
 | reference (exact BitLinear, fp32 lm_head) | 14.501 | |
 | int8 KV cache (per position/head) | 14.508 | +0.05% |
 | lm_head int8/row (int8 activations into it; embedding lookup stays fp32) | 14.515 | +0.09% |
+| lm_head int4/row (the chip's format) | 14.773 | +1.87% |
 | lm_head int4/g64 | 14.643 | +0.98% |
 | master weights rounded to fp16 before ternarization (as the authors' fp16 eval) | 14.501 | 0 (identical) |
 
-So the board can keep the KV cache and the classifier in int8 at no cost
-(int4/g64 head: +1%). The ternary layers are exact by construction. The
+So the board can keep the KV cache and the classifier in int8 at no cost. The
+chip's int4/row head costs +1.9% and saves 24.6 MB/token (219.6 to 195.0 MB,
+282 to 250 s/token). The ternary layers are exact by construction. The
 "fp32" checkpoint holds upcast fp16 values (every tensor round-trips through
 fp16 exactly), so it is really a 1.46 GB fp16 model stored as 2.9 GB. The
 authors' fp16 evaluation therefore sees the very same ternary weights.
@@ -668,10 +670,12 @@ llm/.venv/bin/python llm/models/bitnet.py large --generate "The capital of Franc
 llm/.venv/bin/python llm/models/bitnet.py large --ppl tinystories --ts-windows 160
 llm/.venv/bin/python llm/models/bitnet.py large --ppl wikitext2 --max-seqs 40
 llm/.venv/bin/python llm/models/bitnet.py large --ppl c4 --max-seqs 40
-llm/.venv/bin/python llm/models/bitnet.py large --ppl tinystories --ts-windows 160 --lm-head int8   # also --kv8, --lm-head int4g64, --master-dtype float16
+llm/.venv/bin/python llm/models/bitnet.py large --ppl tinystories --ts-windows 160 --lm-head int4   # chip head; also int8, int4g64, --kv8, --master-dtype float16
+llm/.venv/bin/python llm/models/bitnet.py large --ppl tinystories --ts-windows 160 --ts-bos        # BOS-prefixed windows
 llm/.venv/bin/python llm/models/bitnet.py large --stats                       # ternary zero fractions / scales
 llm/.venv/bin/python llm/models/bitnet.py 3B --generate "The capital of France is" --steps 24 \
     --ppl tinystories wikitext2 --ts-windows 40 --max-seqs 8                  # --max-seqs caps every dataset
+llm/.venv/bin/python llm/models/bitnet.py 3B --ppl tinystories --ts-windows 40 --ts-bos   # ~3.6 GB resident
 ```
 
 Runtimes on the M4 (numpy + Accelerate, shared with other jobs): verify ~2 min;

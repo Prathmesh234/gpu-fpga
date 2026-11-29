@@ -93,7 +93,7 @@ class Board:
     def reader(self):
         buf = b""
         while not self.done:
-            buf += self.p._read_some(20)
+            buf += self.p.read_available(20)
             while len(buf) >= 2:
                 v = buf[0] | (buf[1] << 8)
                 buf = buf[2:]

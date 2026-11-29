@@ -67,9 +67,11 @@ class UsbPort:
         self.baud = baud
         self.actual_baud = actual
         self.mps = 512
+        self.rx = bytearray()           # bytes received but not yet returned
         self.flush()
 
     def flush(self):
+        self.rx = bytearray()
         self.dev.ctrl_transfer(0x40, 0, 1, PORT_IDX)  # purge RX
         self.dev.ctrl_transfer(0x40, 0, 2, PORT_IDX)  # purge TX
         end = time.time() + 0.05
@@ -96,14 +98,24 @@ class UsbPort:
         return bytes(out)
 
     def read_exact(self, n, timeout=2.0):
-        buf = bytearray()
+        """Up to n bytes (fewer on timeout); extra bytes stay buffered."""
         end = time.time() + timeout
-        while len(buf) < n and time.time() < end:
+        while len(self.rx) < n and time.time() < end:
             d = self._read_some(20)
             if d:
-                buf += d
+                self.rx += d
                 end = time.time() + timeout
-        return bytes(buf[:n]) if len(buf) >= n else bytes(buf)
+        out = bytes(self.rx[:n])
+        del self.rx[:n]
+        return out
+
+    def read_available(self, timeout_ms=20):
+        """Whatever is buffered or arrives within timeout_ms."""
+        if not self.rx:
+            self.rx += self._read_some(timeout_ms)
+        out = bytes(self.rx)
+        self.rx = bytearray()
+        return out
 
     def close(self):
         usb.util.release_interface(self.dev, INTF)

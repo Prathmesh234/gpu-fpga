@@ -92,7 +92,7 @@ class Board:
                     on_token(tok)
         raise TimeoutError(f"generation timed out after {len(out)} tokens")
 
-    def stats(self, mhz=72):
+    def stats(self, mhz=54):
         self.p.write(b"S")
         r = self.p.read_exact(16, 2.0)
         tot, vpu, mxu, dma = struct.unpack("<4I", r)
@@ -120,13 +120,17 @@ def main():
         b.upload(image)
     b.load_program(prog)
     prev = ptoks[-1]
-    sys.stdout.write(tok.decode(ptoks))
+
+    def text(x):
+        return x.decode("utf-8", "replace") if isinstance(x, (bytes, bytearray)) else x
+    sys.stdout.write(text(tok.decode(ptoks)))
 
     def show(t):
         nonlocal prev
-        sys.stdout.write(tok.decode_piece(prev, t))
-        sys.stdout.flush()
-        prev = t
+        if t != 0xFFFF:
+            sys.stdout.write(text(tok.decode_piece(prev, t)))
+            sys.stdout.flush()
+            prev = t
 
     out, times, dt = b.generate(ptoks, ngen, on_token=show)
     print()
