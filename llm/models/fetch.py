@@ -16,6 +16,8 @@ Targets:
   bitnet-xl     1bitLLM/bitnet_b1_58-xl weights (5.1 GB fp32)
   bitnet-3b     1bitLLM/bitnet_b1_58-3B weights (13.3 GB fp32)
   wikitext      Salesforce/wikitext wikitext-2-raw-v1 test parquet
+  c4            allenai/c4 en/c4-validation.00000-of-00008.json.gz (40 MB)
+  tinystories-train  first TinyStories train parquet shard (249 MB, vocab stats)
 """
 import os
 import sys
@@ -36,6 +38,7 @@ BITNET_REVS = {
     "microsoft/bitnet-b1.58-2B-4T": "04c3b9ad9361b824064a1f25ea60a8be9599b127",
 }
 WIKITEXT_REV = "b08601e04326c79dfdd32d625aee71d232d685c3"
+C4_REV = "1588ec454efa1a09f29cd18ddd04fe05fc8653a2"
 
 BITNET_META_FILES = [
     "README.md", "config.json", "generation_config.json", "configuration_bitnet.py",
@@ -107,6 +110,19 @@ def fetch_wikitext():
        _local("wikitext"), WIKITEXT_REV, repo_type="dataset")
 
 
+def fetch_c4():
+    path = hf("allenai/c4", "en/c4-validation.00000-of-00008.json.gz", _local("c4_hf"),
+              C4_REV, repo_type="dataset")
+    dst = os.path.join(_local("c4"), os.path.basename(path))
+    if not os.path.exists(dst):
+        os.link(path, dst)
+
+
+def fetch_tinystories_train():
+    hf("roneneldan/TinyStories", "data/train-00000-of-00004-2d5a1467fff1081b.parquet",
+       _local("tinystories"), TINYSTORIES_REV, repo_type="dataset")
+
+
 TARGETS = {
     "tinyllamas": fetch_tinyllamas,
     "tokenizer": fetch_tokenizer,
@@ -116,6 +132,8 @@ TARGETS = {
     "bitnet-xl": lambda: fetch_bitnet_weights("1bitLLM/bitnet_b1_58-xl"),
     "bitnet-3b": lambda: fetch_bitnet_weights("1bitLLM/bitnet_b1_58-3B"),
     "wikitext": fetch_wikitext,
+    "c4": fetch_c4,
+    "tinystories-train": fetch_tinystories_train,
 }
 
 if __name__ == "__main__":

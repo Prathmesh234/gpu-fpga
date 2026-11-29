@@ -35,10 +35,10 @@ class VpuNp:
                 sp[idd] = fadd(A, np.full(n, S, dtype=np.uint32))
             elif op == EXPS:
                 x = to_f(fadd(A, np.full(n, S ^ np.uint32(0x80000000), dtype=np.uint32)))
-                sp[idd] = to_u(np.exp(x.astype(np.float32)))
+                sp[idd] = to_u(np.exp(x.astype(np.float64)).astype(np.float32))
             elif op == SILUMUL:
-                x = to_f(A)
-                sil = (x / (np.float32(1) + np.exp(-x))).astype(np.float32)
+                x = to_f(A).astype(np.float64)
+                sil = (x / (1.0 + np.exp(-x))).astype(np.float32)
                 sp[idd] = fmul(to_u(sil), B)
             elif op == MULADD:
                 sp[idd] = fadd(fmul(A, np.full(n, S, dtype=np.uint32)), B)
@@ -51,19 +51,26 @@ class VpuNp:
                     for v in A:
                         acc = fadd(acc, fmul(v, v))
                 elif op == MAX:
-                    f = to_f(A)
-                    return int(to_u(np.max(f))) if n else 0
+                    best = A[0] if n else np.uint32(0)
+                    for v in A[1:]:
+                        if to_f(v) > to_f(best):
+                            best = v
+                    return int(best)
                 else:
-                    f = np.abs(to_f(A))
-                    return int(to_u(np.max(f))) if n else 0
+                    best = (A[0] & np.uint32(0x7FFFFFFF)) if n else np.uint32(0)
+                    for v in A[1:]:
+                        v = v & np.uint32(0x7FFFFFFF)
+                        if to_f(v) > to_f(best):
+                            best = v
+                    return int(best)
                 return int(acc)
             elif op == QUANT8:
                 q = np.clip(np.rint(to_f(fmul(A, np.full(n, S, dtype=np.uint32)))), -127, 127).astype(np.int64)
                 xb[(dst + i) & 0x1FFF] = (q & 0xFF).astype(np.uint8)
             elif op == SRSQRT:
-                return int(to_u(np.float32(1) / np.sqrt(to_f(S))))
+                return int(to_u(np.float32(1.0 / np.sqrt(np.float64(to_f(S))))))
             elif op == SRECIP:
-                return int(to_u(np.float32(1) / to_f(S)))
+                return int(to_u(np.float32(1.0 / np.float64(to_f(S)))))
             elif op == SMUL:
                 return int(fmul(S, np.uint32(t)))
             elif op == SADD:

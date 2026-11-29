@@ -51,6 +51,7 @@ MODELS = {  # name -> (checkpoint, tokenizer)
 }
 BOS, EOS = 1, 2
 LAYER_MATS = ("wq", "wk", "wv", "wo", "w1", "w2", "w3")
+ATTN_CHUNK = 1 << 24      # max score elements per attention chunk (memory bound only)
 
 
 # ---------------------------------------------------------------------------
@@ -240,17 +241,17 @@ class KVCache:
         else:
             self.k[layer, :, sl], self.v[layer, :, sl] = k, v
 
-    def dequant(self, layer, n):
-        """Float K, V for positions 0..n-1: (B, n, n_kv, head_size)."""
-        k, v = self.k[layer, :, :n], self.v[layer, :, :n]
+    def dequant(self, layer, n, heads=slice(None)):
+        """Float K, V for positions 0..n-1 (and the given kv heads): (B, n, heads, hs)."""
+        k, v = self.k[layer, :, :n, heads], self.v[layer, :, :n, heads]
         if self.kv_bits:
-            k, v = k * self.ks[layer, :, :n], v * self.vs[layer, :, :n]
+            k, v = k * self.ks[layer, :, :n, heads], v * self.vs[layer, :, :n, heads]
         return k, v
 
 
-def rmsnorm(x, w):
-    """run.c rmsnorm: w * (x / sqrt(mean(x^2) + 1e-5)), float32."""
-    ss = np.mean(x * x, axis=-1, keepdims=True, dtype=np.float32) + np.float32(1e-5)
+def rmsnorm(x, w, eps=1e-5):
+    """run.c rmsnorm: w * (x / sqrt(mean(x^2) + eps)), float32."""
+    ss = np.mean(x * x, axis=-1, keepdims=True, dtype=np.float32) + np.float32(eps)
     return w * ((np.float32(1.0) / np.sqrt(ss)) * x)
 
 
@@ -290,12 +291,61 @@ def _int_bmm(a, b, amax, bmax):
     return acc.astype(np.float32)
 
 
+def causal_attention(q, cache, layer, S, mask, attn_int8=False):
+    """Causal multi-head attention of q (B, T, H, hs) over cache positions 0..S-1.
+
+    GQA: query head h uses kv head h // (H // n_kv). mask (T, S) is True where
+    a key is in the future. attn_int8 selects the integer attention variant:
+    q int8 per (token, head), scores = s_q * s_k * (q_int . k_int) / sqrt(hs),
+    softmax in float32, then p * s_v re-quantized to int8 per row so that
+    att @ V is int8 x int8 as well (needs an int8 KV cache)."""
+    B, T, H, hs = q.shape
+    Hkv = cache.k.shape[3]
+    m = H // Hkv
+    # group query heads by their kv head: (B, Hkv, m*T, hs); head h = g*m + j
+    qg = q.reshape(B, T, Hkv, m, hs).transpose(0, 2, 3, 1, 4).reshape(B, Hkv, m * T, hs)
+    # bound the (B, g, m*T, S) score temporaries by chunking over kv heads
+    step = max(1, ATTN_CHUNK // max(1, B * m * T * S))
+    out = np.concatenate([_attend(qg[:, g:g + step], cache, layer, S, mask, attn_int8, g, step)
+                          for g in range(0, Hkv, step)], axis=1)       # (B, Hkv, m*T, hs)
+    out = out.reshape(B, Hkv, m, T, hs).transpose(0, 3, 1, 2, 4)
+    return out.reshape(B, T, H * hs).astype(np.float32)
+
+
+def _attend(qg, cache, layer, S, mask, attn_int8, g0, step):
+    """Attention for kv heads g0..g0+step-1; qg: (B, g, m*T, hs) -> (B, g, m*T, hs)."""
+    B, G, mT, hs = qg.shape
+    T = mask.shape[0]
+    m = mT // T
+    kv = slice(g0, g0 + G)
+    if attn_int8:
+        kq = cache.k[layer, :, :S, kv].transpose(0, 2, 3, 1)    # (B, g, hs, S) int8
+        ks = cache.ks[layer, :, :S, kv].transpose(0, 2, 3, 1)   # (B, g, 1, S)
+        qq, sq = quantize_act(qg)                               # per (head, token)
+        inv_sqrt = np.float32(1.0) / np.float32(np.sqrt(np.float32(hs)))
+        scores = _int_bmm(qq, kq, ACT_QMAX, ACT_QMAX) * sq * ks * inv_sqrt
+    else:
+        kf, vf = cache.dequant(layer, S, kv)
+        scores = (qg @ kf.transpose(0, 2, 3, 1)) / np.float32(np.sqrt(np.float32(hs)))
+    scores = scores.reshape(B, G, m, T, S)
+    scores = np.where(mask, np.float32(-np.inf), scores)
+    p = softmax(scores).reshape(B, G, m * T, S)
+    if attn_int8:
+        vq = cache.v[layer, :, :S, kv].transpose(0, 2, 1, 3)    # (B, g, S, hs) int8
+        vs = cache.vs[layer, :, :S, kv].transpose(0, 2, 3, 1)   # (B, g, 1, S)
+        pq, sp = quantize_act(p * vs)                           # fold v scale, int8 row
+        return _int_bmm(pq, vq, ACT_QMAX, ACT_QMAX) * sp
+    return p @ vf.transpose(0, 2, 1, 3)                         # (B, g, m*T, hs)
+
+
 class Transformer:
     """llama2.c Llama-2 architecture; weights float32 arrays or QTensors."""
 
     def __init__(self, cfg, weights, qc=QuantConfig(), name=""):
         self.cfg, self.w, self.qc, self.name = cfg, weights, qc, name
         self._qcache = {}      # (matrix name, WeightQuant) -> quantized, shared by variants
+        self._hessians = None  # GPTQ calibration statistics (gptq.collect_hessians)
+        self.capture = None    # optional hook(name, layer, x) on every matmul input
 
     @classmethod
     def load(cls, name_or_path):
@@ -308,8 +358,17 @@ class Transformer:
         def q(name, wq):
             if (name, wq) not in self._qcache:
                 m = self.w[name]
-                self._qcache[name, wq] = (quantize_weight(m, wq) if m.ndim == 2 else
-                                          [quantize_weight(m[l], wq) for l in range(len(m))])
+                if wq.clip == "gptq":
+                    import gptq
+                    if self._hessians is None:
+                        calib = gptq.calibration_windows(self.cfg.vocab_size)
+                        self._hessians = gptq.collect_hessians(self, calib)
+                    H = lambda l: self._hessians[gptq.INPUT_OF[name], l]  # noqa: E731
+                    fn = lambda mat, l: gptq.gptq_quantize(mat, H(l), wq)  # noqa: E731
+                else:
+                    fn = lambda mat, l: quantize_weight(mat, wq)  # noqa: E731
+                self._qcache[name, wq] = (fn(m, None) if m.ndim == 2 else
+                                          [fn(m[l], l) for l in range(len(m))])
             return self._qcache[name, wq]
 
         w = dict(self.w)
@@ -344,52 +403,28 @@ class Transformer:
         S = pos0 + T
         # causal mask: query at absolute position pos0+t sees keys 0..pos0+t
         mask = np.arange(S)[None, :] > (pos0 + np.arange(T))[:, None]   # (T, S)
+        def mm(x, name, l=None):
+            if self.capture is not None:
+                self.capture(name, l, x)
+            return linear(x, self.w[name] if l is None else self.w[name][l], act)
+
         for l in range(cfg.n_layers):
             xb = rmsnorm(x, self.w["rms_att"][l])
-            q = linear(xb, self.w["wq"][l], act).reshape(B, T, H, hs)
+            q = mm(xb, "wq", l).reshape(B, T, H, hs)
             k = linear(xb, self.w["wk"][l], act).reshape(B, T, Hkv, hs)
             v = linear(xb, self.w["wv"][l], act).reshape(B, T, Hkv, hs)
             q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
             cache.store(l, pos0, k, v)
-            att = self._attention(q, cache, l, S, mask)              # (B, T, dim)
-            x = x + linear(att, self.w["wo"][l], act)
+            att = causal_attention(q, cache, l, S, mask, qc.attn_int8)  # (B, T, dim)
+            x = x + mm(att, "wo", l)
             xb = rmsnorm(x, self.w["rms_ffn"][l])
-            h1 = linear(xb, self.w["w1"][l], act)
+            h1 = mm(xb, "w1", l)
             h3 = linear(xb, self.w["w3"][l], act)
             with np.errstate(over="ignore"):
                 h = h1 * (np.float32(1.0) / (np.float32(1.0) + np.exp(-h1))) * h3
-            x = x + linear(h, self.w["w2"][l], act)
+            x = x + mm(h, "w2", l)
         x = rmsnorm(x, self.w["rms_final"])
-        return linear(x, self.w["wcls"], act)
-
-    def _attention(self, q, cache, l, S, mask):
-        """Causal multi-head attention of q (B, T, H, hs) over cache positions 0..S-1."""
-        cfg = self.cfg
-        B, T, H, hs = q.shape
-        Hkv, m = cfg.n_kv_heads, cfg.kv_mul
-        # group query heads by their kv head: (B, Hkv, m*T, hs); head h = g*m + j
-        qg = q.reshape(B, T, Hkv, m, hs).transpose(0, 2, 3, 1, 4).reshape(B, Hkv, m * T, hs)
-        inv_sqrt = np.float32(1.0) / np.float32(np.sqrt(np.float32(hs)))
-        if self.qc.attn_int8:
-            kq = cache.k[l, :, :S].transpose(0, 2, 3, 1)            # (B, Hkv, hs, S) int8
-            ks = cache.ks[l, :, :S].transpose(0, 2, 3, 1)           # (B, Hkv, 1, S)
-            qq, sq = quantize_act(qg)                               # per (head, token)
-            scores = _int_bmm(qq, kq, ACT_QMAX, ACT_QMAX) * sq * ks * inv_sqrt
-        else:
-            kf, vf = cache.dequant(l, S)
-            scores = (qg @ kf.transpose(0, 2, 3, 1)) / np.float32(np.sqrt(np.float32(hs)))
-        scores = scores.reshape(B, Hkv, m, T, S)
-        scores = np.where(mask, np.float32(-np.inf), scores)
-        p = softmax(scores).reshape(B, Hkv, m * T, S)
-        if self.qc.attn_int8:
-            vq = cache.v[l, :, :S].transpose(0, 2, 1, 3)            # (B, Hkv, S, hs) int8
-            vs = cache.vs[l, :, :S].transpose(0, 2, 3, 1)           # (B, Hkv, 1, S)
-            pq, sp = quantize_act(p * vs)                           # fold v scale, int8 row
-            out = _int_bmm(pq, vq, ACT_QMAX, ACT_QMAX) * sp
-        else:
-            out = p @ vf.transpose(0, 2, 1, 3)                      # (B, Hkv, m*T, hs)
-        out = out.reshape(B, Hkv, m, T, hs).transpose(0, 3, 1, 2, 4)
-        return out.reshape(B, T, H * hs).astype(np.float32)
+        return mm(x, "wcls")
 
     def logits_for(self, tokens):
         """Logits for a whole sequence or batch of sequences (B, T) in one pass."""

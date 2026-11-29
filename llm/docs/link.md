@@ -22,3 +22,11 @@ Consequences for the design:
 
 Reproduce: `bash llm/build.sh linktest2_top lt2_8m -set BAUD 8000000`,
 flash, then `llm/.venv/bin/python llm/host/linktest2.py 8000000 up 1000000 65536 50 --usb`.
+
+## microSD slot (probed Nov 2026)
+
+`rtl/spibridge_top.sv` + `host/sdprobe.py` drive the TF slot in SPI mode
+(CLK 83, CMD 82, DAT0 84, DAT3 81). No card answered CMD0 (MISO stays high
+through 512 power-up clocks and 5 retries), so the slot is presumably empty.
+A card would be the single biggest win for streamed models: SD 4-bit mode
+reads ~20 MB/s, about 25x the USB link.

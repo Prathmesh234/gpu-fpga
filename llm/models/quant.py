@@ -48,7 +48,8 @@ class WeightQuant:
     kind:  "int8" | "int4" | "ternary"
     group: None = one scale per output row, 0 = one scale per tensor,
            G > 0 = one scale per G consecutive inputs within a row.
-    clip:  "absmax" (s = absmax/qmax) or "mse" (searched clipping; int8/int4 only)
+    clip:  "absmax" (s = absmax/qmax), "mse" (searched clipping) or "gptq"
+           (absmax scales, GPTQ-chosen integers; see gptq.py); the last two int8/int4 only
     """
     kind: str
     group: int | None = None
@@ -56,20 +57,21 @@ class WeightQuant:
 
     def __post_init__(self):
         assert self.kind in QMAX, self.kind
-        assert self.clip in ("absmax", "mse") and not (self.clip == "mse" and self.kind == "ternary")
+        assert self.clip in ("absmax", "mse", "gptq") and not (
+            self.clip != "absmax" and self.kind == "ternary")
 
     @property
     def label(self):
         g = {None: "row", 0: "tensor"}.get(self.group, f"g{self.group}")
-        return f"{self.kind}/{g}" + ("/mse" if self.clip == "mse" else "")
+        return f"{self.kind}/{g}" + ("" if self.clip == "absmax" else f"/{self.clip}")
 
 
 @dataclass
 class QTensor:
     """A quantized (out, in) weight matrix.
 
-    q:     float32 array of integers in [-qmax, qmax], shape (out, in)
-           (float32 so BLAS can be used; values are exact integers)
+    q:     integers in [-qmax, qmax], shape (out, in); int8 storage (converted
+           to float32 for BLAS at each use) or float32
     scale: float32 array, shape (out or 1, n_groups)
     group: group size along `in`; group j covers inputs [j*group, (j+1)*group),
            the last group may be partial (in % group != 0, e.g. hidden_dim 172)
@@ -92,9 +94,13 @@ class QTensor:
         s = self.scale if (rows is None or self.scale.shape[0] == 1) else self.scale[rows]
         return np.repeat(s, self.group, axis=-1)[..., :self.q.shape[1]]
 
+    def qf32(self):
+        """Integer values as float32 (for BLAS)."""
+        return self.q if self.q.dtype == np.float32 else self.q.astype(np.float32)
+
     def dequant(self, rows=None):
         """Float32 weights q * s (optionally only the given rows, e.g. an embedding lookup)."""
-        q = self.q if rows is None else self.q[rows]
+        q = self.qf32() if rows is None else self.q[rows].astype(np.float32)
         return (q * self.scale_per_input(rows)).astype(np.float32)
 
     def storage_bytes(self, scale_bytes=2):
@@ -129,7 +135,7 @@ def quantize_weight(w, wq: WeightQuant, scale_dtype=np.float16) -> QTensor:
     scale = np.maximum(stat, EPS).astype(scale_dtype).astype(np.float32)
     qt = QTensor(q=w, scale=scale, kind=wq.kind, group=group)
     s = qt.scale_per_input()                                 # (out or 1, in)
-    qt.q = np.clip(np.rint(w / s), -qt.qmax, qt.qmax).astype(np.float32)
+    qt.q = np.clip(np.rint(w / s), -qt.qmax, qt.qmax).astype(np.int8)
     return qt
 
 
@@ -198,8 +204,9 @@ def qlinear(x, w, act_bits=8):
     assert act_bits == 8, "only int8 activations are modelled"
     xq, sx = quantize_act(x2)
     n_groups = w.scale.shape[1]
+    wq = w.qf32()
     if n_groups == 1:
-        acc = int_matmul(xq, w.q, ACT_QMAX, w.qmax)              # (T, N) exact
+        acc = int_matmul(xq, wq, ACT_QMAX, w.qmax)               # (T, N) exact
         y = acc.astype(np.float32, copy=False)
         y *= w.scale[:, 0]                                        # per-row / tensor scale
         y *= sx                                                   # per-token scale
@@ -209,7 +216,7 @@ def qlinear(x, w, act_bits=8):
         y = np.zeros((x2.shape[0], w.q.shape[0]), dtype=np.float32)
         for j in range(n_groups):
             sl = slice(j * g, min((j + 1) * g, k))
-            part = xq[:, sl] @ w.q[:, sl].T                       # exact int partial sums
+            part = xq[:, sl] @ wq[:, sl].T                        # exact int partial sums
             part *= w.scale[:, j]                                 # times fp16 group scale
             y += part                                             # fp32 accumulate
         y *= sx

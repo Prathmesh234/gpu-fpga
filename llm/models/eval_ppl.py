@@ -53,12 +53,23 @@ VARIANTS = {   # name -> (QuantConfig, description)
     "w4g64": (QuantConfig(W("int4", 64), W("int4", 64), **A8), "int4/g64 all weights"),
     "w4g32": (QuantConfig(W("int4", 32), W("int4", 32), **A8), "int4/g32 all weights"),
     "w4-c8": (QuantConfig(W("int4"), W("int8"), **A8), "int4/row layers, int8/row cls"),
-    "w4m-c8": (QuantConfig(W("int4", clip="mse"), W("int8"), **A8),
-               "int4/row MSE layers, int8/row cls"),
     "w4g64-c8": (QuantConfig(W("int4", 64), W("int8"), **A8), "int4/g64 layers, int8/row cls"),
     "w8-c4": (QuantConfig(W("int8"), W("int4"), **A8), "int8/row layers, int4/row cls"),
+    "w8-c4g32": (QuantConfig(W("int8"), W("int4", 32), **A8), "int8/row layers, int4/g32 cls"),
+    "w4q-c8": (QuantConfig(W("int4", clip="gptq"), W("int8"), **A8),
+               "int4/row GPTQ layers, int8/row cls"),
+    "w4g64q-c8": (QuantConfig(W("int4", 64, clip="gptq"), W("int8"), **A8),
+                  "int4/g64 GPTQ layers, int8/row cls"),
+    "w4g64q-c4g32q": (QuantConfig(W("int4", 64, clip="gptq"), W("int4", 32, clip="gptq"), **A8),
+                      "int4/g64 GPTQ layers, int4/g32 GPTQ cls"),
+    "w4g64q-c8-kv8-ia": (QuantConfig(W("int4", 64, clip="gptq"), W("int8"), kv_bits=8,
+                                     attn_int8=True, **A8),
+                         "w4g64q-c8 + int8 KV + integer attention"),
     "t-c8": (QuantConfig(W("ternary", 0), W("int8"), **A8),
              "ternary absmean/tensor layers, int8/row cls"),
+    # earlier MSE-clip combos (kept so old result files still render)
+    "w4m-c8": (QuantConfig(W("int4", clip="mse"), W("int8"), **A8),
+               "int4/row MSE layers, int8/row cls"),
     "w4m-kv8-ia": (QuantConfig(W("int4", clip="mse"), W("int4", clip="mse"), kv_bits=8,
                                attn_int8=True, **A8),
                    "w4m + int8 KV + integer attention"),
@@ -93,6 +104,9 @@ def log_softmax(x):
     return x - m - np.log(np.sum(np.exp(x - m), axis=-1, keepdims=True))
 
 
+DEFAULT = [v for v in VARIANTS if v not in ("w4m-c8", "w4m-kv8-ia")]
+
+
 def evaluate(name, variant_names, n_windows=160, window=256, batch=8, gen_steps=256):
     model, tok = llama2c.load(name)
     cfg = model.cfg
@@ -123,9 +137,14 @@ def evaluate(name, variant_names, n_windows=160, window=256, batch=8, gen_steps=
     print(file=sys.stderr)
 
     ref_seq = llama2c.generate(model, [BOS], gen_steps, stop_at_bos=False)
+    path = os.path.join(RESULTS, f"{name}.json")
+    old = json.load(open(path)) if os.path.exists(path) else {}
+    same = (old.get("n_tokens") == n_windows * window and old.get("window") == window
+            and old.get("gen_steps") == gen_steps)
     results = {"model": name, "config": cfg.__dict__, "n_tokens": int(n_windows * window),
                "window": window, "gen_steps": gen_steps,
-               "float_greedy_text": tok.decode(ref_seq), "variants": {}}
+               "float_greedy_text": tok.decode(ref_seq),
+               "variants": dict(old.get("variants", {})) if same else {}}
     for v in names:
         m = models[v]
         seq = ref_seq if v == "fp32" else llama2c.generate(m, [BOS], gen_steps, stop_at_bos=False)
@@ -139,8 +158,10 @@ def evaluate(name, variant_names, n_windows=160, window=256, batch=8, gen_steps=
             gen_tf=float(np.mean(tf_arg == np.array(ref_seq[1:]))), gen_div=int(gen_div),
             eval_sec=round(s["sec"], 1),
             gen_text=None if v == "fp32" else tok.decode(seq)[:400])
-    os.makedirs(RESULTS, exist_ok=True)
-    with open(os.path.join(RESULTS, f"{name}.json"), "w") as f:
+    order = list(VARIANTS)       # merged with earlier runs, in VARIANTS order
+    results["variants"] = dict(sorted(results["variants"].items(),
+                                      key=lambda kv: order.index(kv[0]) if kv[0] in order else 99))
+    with open(path, "w") as f:
         json.dump(results, f, indent=1)
     return results
 
@@ -159,7 +180,7 @@ def table(res):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("models", nargs="+", choices=list(llama2c.MODELS))
-    ap.add_argument("--variants", nargs="+", default=list(VARIANTS), choices=list(VARIANTS))
+    ap.add_argument("--variants", nargs="+", default=DEFAULT, choices=list(VARIANTS))
     ap.add_argument("--windows", type=int, default=160)
     ap.add_argument("--window", type=int, default=256)
     ap.add_argument("--batch", type=int, default=8)

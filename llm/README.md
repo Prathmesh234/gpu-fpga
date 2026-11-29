@@ -1,0 +1,55 @@
+# TLLM — LLM inference on a Tang Nano 20K
+
+A purpose-built LLM accelerator for the Tang Nano 20K (Gowin GW2AR-18C: 20k
+LUT, 46 block RAMs, 8 MB in-package SDRAM), with the host Mac as the memory
+for models that do not fit on the board. Goal: run a 3B-parameter model
+(BitNet b1.58 3B) as fast as the hardware allows, getting there by
+iterating on smaller models.
+
+## Measured hardware limits
+
+| what | measured | doc |
+|------|----------|-----|
+| host -> FPGA link | **784 KB/s** (8 Mbaud, libusb, bypassing the macOS 3 Mbaud cap) | docs/link.md |
+| FPGA -> host link | ~72 KB/s (throttled), RTT 1-6 ms | docs/link.md |
+| SDRAM streaming | **278 MB/s** read, 276 MB/s write at 72 MHz, all 8 MB clean | docs/sdram.md |
+
+Every design decision follows from two numbers: a model resident in SDRAM is
+bound by bytes-per-token / 278 MB/s, a model streamed from host RAM by
+bytes-per-token / 0.78 MB/s.
+
+## Architecture (docs/arch.md)
+
+Controller + three units sharing an 8K-word fp32 scratchpad:
+
+- **MXU** — streams a weight matrix from SDRAM at one 32-bit word per clock:
+  4 int8, 8 int4 or 16 ternary MACs per cycle against an int8 activation
+  vector, exact int32 accumulation, fp32 per-row scale, optional
+  accumulate-into-residual and argmax (greedy sampling fused into the lm_head).
+- **VPU** — fp32 vector unit: elementwise ops, reductions, exp / silu /
+  rsqrt / reciprocal, int8 quantization into the MXU input buffer.
+- **DMA** — SDRAM <-> scratch, embedding-row dequantization, KV-cache writes
+  (K rows with scale headers, V transposed so attention is two matvecs).
+- **Controller** — 128-bit instructions, position/token/head-relative
+  addressing, a head loop, prompt feeding and token output.
+
+The whole forward pass runs on the FPGA. The host sends the prompt and
+receives token ids.
+
+## Software
+
+- `ref/compile_llama.py` — llama2.c checkpoint -> SDRAM image + program
+- `ref/tllm_ref.py` — instruction-level system reference (the spec the RTL is
+  checked against)
+- `host/tllm.py` — upload, run, stream tokens from the board
+- `models/` — float references, quantization studies (llama2.c, BitNet)
+
+## Iterations
+
+| step | model | where weights live | status |
+|------|-------|--------------------|--------|
+| 0 | link + SDRAM bring-up | — | done, on board |
+| 1 | stories260K (int8) | SDRAM | compiler + reference done; RTL integration in progress |
+| 2 | stories15M (int4, 128 ctx) | SDRAM (99% full) | compiles, coherent in the reference |
+| 3 | BitNet b1.58 large (0.7B) | host RAM, streamed | design (v2: SDRAM ring, chunked FFN, nested loops) |
+| 4 | BitNet b1.58 3B | host RAM, streamed | design |
