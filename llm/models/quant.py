@@ -13,7 +13,8 @@ Weights (offline, symmetric, no zero point)
                 only a better scale; AWQ-style clipping without activations)
   Scale granularity: one scale per tensor, per output row, or per group of G
   consecutive input elements of a row (g(k) = k // G). Scales are rounded to
-  fp16 (what would be stored on the board) before q is computed from them.
+  fp16 by default before q is computed from them (WeightQuant.scale_dtype;
+  "float32" matches the fp32 row headers of llm/ref/compile_llama.py).
 
 Activations (dynamic, per vector = per token row, every matmul input)
     inv = 127 / max(absmax(x), 1e-5)      (float32)
@@ -50,20 +51,24 @@ class WeightQuant:
            G > 0 = one scale per G consecutive inputs within a row.
     clip:  "absmax" (s = absmax/qmax), "mse" (searched clipping) or "gptq"
            (absmax scales, GPTQ-chosen integers; see gptq.py); the last two int8/int4 only
+    scale_dtype: precision of the stored scales, "float16" (default) or "float32"
     """
     kind: str
     group: int | None = None
     clip: str = "absmax"
+    scale_dtype: str = "float16"
 
     def __post_init__(self):
         assert self.kind in QMAX, self.kind
         assert self.clip in ("absmax", "mse", "gptq") and not (
             self.clip != "absmax" and self.kind == "ternary")
+        assert self.scale_dtype in ("float16", "float32")
 
     @property
     def label(self):
         g = {None: "row", 0: "tensor"}.get(self.group, f"g{self.group}")
-        return f"{self.kind}/{g}" + ("" if self.clip == "absmax" else f"/{self.clip}")
+        return (f"{self.kind}/{g}" + ("" if self.clip == "absmax" else f"/{self.clip}")
+                + ("/s32" if self.scale_dtype == "float32" else ""))
 
 
 @dataclass
@@ -109,8 +114,9 @@ class QTensor:
         return n_out * n_in * BITS[self.kind] // 8 + self.scale.size * scale_bytes
 
 
-def quantize_weight(w, wq: WeightQuant, scale_dtype=np.float16) -> QTensor:
+def quantize_weight(w, wq: WeightQuant, scale_dtype=None) -> QTensor:
     """Quantize a float (out, in) matrix according to `wq` (see module docstring)."""
+    scale_dtype = np.dtype(scale_dtype or wq.scale_dtype)
     w = np.asarray(w, dtype=np.float32)
     n_out, n_in = w.shape
     if wq.group == 0:                                        # one block: whole tensor

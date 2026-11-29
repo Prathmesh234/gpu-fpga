@@ -72,7 +72,7 @@ module vpu #(parameter integer AW = 13) (
             for (i = 0; i < c_n; i = i + 1) begin
                 rd(c_a + i * c_as, A);
                 if (c_op <= 6'd2 || c_op == 6'd6 || c_op == 6'd7)
-                    rd((c_b + i * c_bs) ^ (c_bswap ? 1 : 0), B);
+                    rd(c_b + ((i * c_bs) ^ (c_bswap ? 1 : 0)), B);
                 case (c_op)
                     6'd0: wr(c_dst + i * c_ds, fpb::fadd(A, B));
                     6'd1: wr(c_dst + i * c_ds, fpb::fadd(A, B ^ 32'h80000000));

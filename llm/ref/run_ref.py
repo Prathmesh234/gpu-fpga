@@ -10,7 +10,7 @@ from tllm_ref import Machine
 
 def get_vpu(kind):
     if kind == "ref":
-        from vpu_adapter import VpuRef
+        from vpu_ref import VpuRef          # bit-exact model of rtl/vpu.sv
         return VpuRef()
     from vpu_np import VpuNp
     return VpuNp()

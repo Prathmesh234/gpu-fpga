@@ -37,6 +37,10 @@ module sdram_model #(
     reg        pv [0:7];
     integer i;
     initial for (i = 0; i < 8; i = i + 1) pv[i] = 0;
+    // power-up contents are garbage on the board; zeros here so that masked
+    // lanes (x * 0) don't turn into X in simulation
+    integer zi;
+    initial for (zi = 0; zi < (1 << ABITS); zi = zi + 1) mem[zi] = 32'd0;
 
     wire [3:0] c = {cs_n, ras_n, cas_n, we_n};
     function [20:0] waddr(input [1:0] b, input [10:0] r, input [7:0] col);

@@ -114,6 +114,13 @@ The stories260K output also matches the greedy sample in its `readme.md` word fo
   of G consecutive inputs within a row (last group may be partial: stories260K
   has hidden_dim 172). **Scales are rounded to fp16 before `q` is computed**
   (that is what would be stored). Rounding is round-half-to-even (`np.rint`).
+  The current board image (`llm/ref/compile_llama.py`) stores *fp32* row-scale
+  headers instead. `WeightQuant(kind, scale_dtype="float32")` reproduces its
+  integers and scales exactly (checked on stories15M int8 and int4 matrices).
+  fp16 scales change 0.01-0.6% of the integers by one step, and ppl by about 0.1%
+  (noise), so all tables here hold for either.
+  The MXU currently has per-row scales only; the group-wise rows are what a
+  per-group-scale extension would buy.
 * **Activations**, dynamic, every matmul input, per token vector:
   `inv = 127 / max(absmax(x), 1e-5)` (fp32), `q_x = clip(rint(x * inv), -128, 127)`
   (always within +-127), `s_x = 1/inv`. q/k/v share one quantized input, as do w1/w3.
@@ -314,12 +321,19 @@ scales are per row. On the 40,960-position slice (`vocab_prune.py stories15M
 | 16384 | 100.0000% | 0.0208% | 2.6523 | 2.6522 | 100.00% | 11.69 (no) | 9.59 (no) | 8.70 (no) |
 | 32000 | 100.0000% | 0.0000% | 2.6531 | 2.6531 | 100.00% | 16.22 (no) | 12.12 (no) | 13.23 (no) |
 
+Both ppl columns are over the in-vocabulary targets only, which is why they fall
+as K shrinks. Compare them with each other: renormalizing the softmax over the
+kept ids never hurts the kept tokens. The cost of pruning is the OOV column.
 `valid OOV` is over the full 5.07 M-token validation set. Pruned tokens can
 never be generated, but in greedy decoding the argmax is never a pruned token
 for K >= 6144 (100.00%) and only 0.2% of positions differ at K=4096.
 Prompts must use kept tokens; the host can re-encode or reject. **With K=4096
 every weight can stay int8 and stories15M fits (8.12 MB),** whereas with the
-full vocabulary not even all-int4 fits (8.62 MB).
+full vocabulary not even all-int4 fits (8.62 MB). The same check on stories42M
+(`vocab_prune.py stories42M --variant w4g64q-c8`) gives the same coverage, and
+at K=8192 ppl 2.4244 pruned versus 2.4265 full with 100% argmax agreement.
+For the streamed models, pruning therefore cuts the classifier's bytes/token
+by 4x for free.
 
 ## 5. BitNet b1.58 (`bitnet.py`)
 
@@ -392,7 +406,43 @@ usefully:** the cheapest, large, is about 4-5 minutes per token over the link.
 
 ### Numpy reference results
 
-__BITNET_RESULTS__
+`bitnet.py` reads the fp32 master weights, ternarizes each projection exactly
+as `utils_quant.weight_quant` does, and runs every BitLinear as int8 x ternary
+with exact integer accumulation. Tokenization is sentencepiece on the repo's
+`tokenizer.model`; it is identical to the repo's `tokenizer.json` on all 2,891
+wikitext-2 test lines and 2,000 C4 docs. Packing follows the authors'
+`eval_utils.get_test_dataset`: each line is tokenized plus EOS, then greedily packed
+into `[BOS, ...]` docs of at most 2048 tokens.
+
+Greedy, "The capital of France is" -> *"Paris. It is the largest city in the
+country and the second largest in Europe. It is also the most populous city in
+the world."* (32 tokens; BitNet-large).
+
+| model | eval | tokens | ppl |
+|---|---|---:|---:|
+| large | wikitext-2 test, first 40 packed docs | 77,097 | **13.97** |
+| large | C4 validation shard 0, first 40 packed docs | 68,596 | **11.59** |
+| large | mean of the two (what the authors' `eval_ppl.py` prints as "Avg PPL") | | **12.78** |
+| large | README "BitNet b1.58 700M (reproduced)" PPL (fp16, full sets) | | 12.78 |
+| large | TinyStories slice (the same 40,960 tokens as section 3) | 40,960 | 14.50 |
+__BITNET_3B_ROWS__
+
+The mean of our two 40-doc subsets equals the README's 12.78 to the printed
+precision. Part of that is luck with the subsets, but it confirms the
+architecture, the quantizer and the stored fp16 RoPE table.
+
+Hardware-relevant variants (large, TinyStories slice, 40,960 tokens):
+
+| variant | ppl | Δ |
+|---|---:|---:|
+| reference (exact BitLinear, fp32 lm_head) | 14.501 | |
+| int8 KV cache (per position/head) | 14.508 | +0.05% |
+| lm_head int8/row (int8 activations into it; embedding lookup stays fp32) | 14.515 | +0.09% |
+| lm_head int4/g64 | __B_C4__ | __B_C4D__ |
+| master weights rounded to fp16 before ternarization (as the authors' fp16 eval) | __B_F16__ | __B_F16D__ |
+
+So the board can keep the KV cache and the classifier in int8 at no cost.
+The ternary layers are exact by construction.
 
 ## 6. Reproduce
 

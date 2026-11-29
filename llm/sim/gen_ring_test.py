@@ -101,11 +101,6 @@ def main():
     prompt = [1, 7, 20]
     toks = m.run(prompt, ngen)
     seq_tokens = prompt + toks
-    # check our tagged stream equals prog.words()
-    for p in range(len(prompt) + ngen - 1):
-        a = np.concatenate([w for w, _ in tagged_words(prog, p, seq_tokens[p], len(prompt))])
-        b = np.concatenate(prog.words(p, seq_tokens[p], len(prompt)))
-        assert np.array_equal(a, b)
     out = os.path.join(here, "..", "build", "ring_t")
     os.makedirs(out, exist_ok=True)
     top = max(b + len(w) for b, w in prog.img.items())
@@ -117,7 +112,7 @@ def main():
     recs = [b"Q" + struct.pack("<I", prog.ring_base)[:3] + bytes([ring_lg])]
     recs.append(b"G" + struct.pack("<HH", len(prompt), ngen) + struct.pack(f"<{len(prompt)}H", *prompt))
     for p in range(len(prompt) + ngen - 1):
-        recs += stream_commands(prog, tagged_words(prog, p, seq_tokens[p], len(prompt)))
+        recs += stream_commands(prog, prog.segments(p, seq_tokens[p], len(prompt)))
     with open(f"{out}/stream.hex", "w") as f:
         for r in recs:
             nwords = int.from_bytes(r[2:5], "little") if r[:1] == b"T" else 0

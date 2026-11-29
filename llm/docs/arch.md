@@ -155,3 +155,24 @@ scalars. Reductions return a scalar result r.
 | `I` | n[2] then n x 16 bytes | load IMEM |
 | `G` | plen[2] ngen[2] tokens[2*plen] | run: generate; FPGA streams token ids (2 bytes each) then 0xFFFF |
 | `S` | | dump stats: cycle counters per unit |
+
+## VPU (exact definitions; details in docs/vpu.md, model ref/vpu_ref.py)
+
+- FTZ corner: results are rounded to 24 bits with an unbounded exponent and
+  flushed if the rounded magnitude is below 2^-126 (so fmul results in
+  [2^-126 - 2^-151, 2^-126) become 2^-126). Every NaN result is 0x7FC00000.
+- exp(x) = 2^(x log2 e) with |x| log2 e formed in fixed point (26 fraction bits,
+  L = round(log2(e) 2^26) = 96817625), recip and rsqrt by 512-entry tables of
+  C0[23:0], C1[11:0] with linear interpolation; table contents are generated
+  deterministically by `vpu_ref.gen_tables()` (ref/vpu_tables.hex,
+  rtl/fp32_tables.sv). Max relative error ~1e-6. recip(+-0) = +-2^127,
+  rsqrt(+-0) = sqrt(2) 2^63, rsqrt(x < 0) = NaN.
+- SILUMUL: D = fmul(fmul(A, recip(fadd(1, exp(-A)))), B).
+- SUM / SUMSQ are not sequential: 8 interleaved partial sums (element i goes to
+  slot i mod 8, each slot starts at -0), folded as ((((((p0+p1)+p2)+p3)+p4)+p5)+p6)+p7.
+- MAX uses the total order of the FTZ'd bit patterns (-0 < +0), start -Inf;
+  ABSMAX starts at +0. r = 0 for elementwise ops.
+- B with bswap is b + ((i*bs) ^ 1) (offset swap, pairs relative to b).
+- QUANT8 ftoi8: NaN -> 0, +-Inf -> +-127; XBUF byte address (dst + i) mod 2^14.
+- In place is supported when dst equals a (ds = as >= 1) or b (ds = bs >= 1,
+  bswap allowed); other dst/source overlaps are undefined.

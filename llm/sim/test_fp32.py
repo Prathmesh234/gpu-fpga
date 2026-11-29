@@ -88,10 +88,12 @@ def gen(n, rng):
                         rng.uniform(-100, 100, k - 2 * (k // 3))]).astype(np.float32)
     f[: k // 20] = np.float32(127.5) * np.where(rng.random(k // 20) < 0.5, -1, 1)
     cats.append((fp32.f2u(f), bits(k)))
+    k3 = k - k // 2 - k // 4
     f = np.concatenate([rng.uniform(-90, 90, k // 2), rng.uniform(-1, 1, k // 4),
-                        np.ldexp(rng.uniform(-1, 1, k - 3 * (k // 4)), rng.integers(-40, 2, k - 3 * (k // 4)))])
+                        np.ldexp(rng.uniform(-1, 1, k3), rng.integers(-40, 2, k3))])
     cats.append((fp32.f2u(f.astype(np.float32)), bits(k)))
     rest = n - sum(len(c[0]) for c in cats)
+    assert rest >= 0, rest
     cats.append((normal(rest), normal(rest)))
     x = np.concatenate([c[0] for c in cats]).astype(np.uint32)
     y = np.concatenate([c[1] for c in cats]).astype(np.uint32)

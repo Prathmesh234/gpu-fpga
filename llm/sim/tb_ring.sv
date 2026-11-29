@@ -81,6 +81,27 @@ module tb;
     if (err == 0 && ntok == ngen && mem.errors == 0) $display("PASS"); else $display("FAIL");
     $finish;
   end
+  integer tfd; initial tfd = $fopen("build/ring_t/rtl_trace.txt", "w");
+  function [31:0] csum(input integer lo, input integer n);
+    integer q; reg [31:0] acc; begin acc = 0; for (q = 0; q < n; q = q + 1) acc = acc + dut.scratch[lo + q]; csum = acc; end
+  endfunction
+  always @(posedge clk) if (dut.u_ctrl.st == 4'd6 && dut.u_ctrl.pos < 3)
+    $fdisplay(tfd, "%0d %0d %0d %0d %0d %08x %08x s1=%08x s10=%08x s11=%08x", dut.u_ctrl.pos, dut.u_ctrl.L,
+              dut.u_ctrl.H, dut.u_ctrl.pc, dut.ring_read, csum(0, 64), csum(64, 64),
+              dut.u_ctrl.sreg[1], dut.u_ctrl.sreg[10], dut.u_ctrl.sreg[11]);
+  integer nmw = 0;
+  always @(posedge clk) if (dut.u_mxu.sp_we && nmw < 400) begin
+    nmw = nmw + 1;
+    if (nmw >= 49 && nmw <= 66) $display("[%0t] mxu write #%0d addr %0d data %08x (unit %0d, pc %0d, H %0d)", $time, nmw,
+      dut.u_mxu.sp_waddr, dut.u_mxu.sp_wdata, dut.u_ctrl.unit, dut.u_ctrl.pc, dut.u_ctrl.H);
+  end
+  always @(posedge clk) if (dut.u_ctrl.st == 4'd6 && (dut.u_ctrl.pc == 56 || dut.u_ctrl.pc == 70) && dut.u_ctrl.pos == 0)
+    $display("[%0t] issue pc %0d H %0d: mxu writes so far %0d", $time, dut.u_ctrl.pc, dut.u_ctrl.H, nmw);
+  reg dumped = 0; integer qq;
+  always @(posedge clk) if (!dumped && dut.u_ctrl.st == 4'd6 && dut.u_ctrl.pc == 72) begin
+    dumped = 1;
+    for (qq = 64; qq < 128; qq = qq + 1) $write("%08x%s", dut.scratch[qq], (qq % 8 == 7) ? "\n" : " ");
+  end
   initial begin #(`TIMEOUT_US * 1000.0);
     $display("TIMEOUT: ctrl st %0d pc %0d unit %0d pos %0d; ring written %0d read %0d; sent %0d credit %0d; mxu busy %0d dma st %0d",
       dut.u_ctrl.st, dut.u_ctrl.pc, dut.u_ctrl.unit, dut.u_ctrl.pos, dut.ring_written, dut.ring_read,

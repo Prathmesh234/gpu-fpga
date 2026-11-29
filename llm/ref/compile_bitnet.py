@@ -133,7 +133,10 @@ class BitnetProgram:
                 ch.append(np.concatenate([t2_matrix(g[rows]).reshape(-1), t2_matrix(u[rows]).reshape(-1),
                                           fw[rows].view(np.uint32)]))
             e["ffn"] = np.concatenate(ch)
-            e["down"] = t2_matrix(L["down"].q.astype(np.int64)).reshape(-1)
+            # down_proj streamed as column chunks: chunk c = W_down[:, cC:(c+1)C], row major
+            dq = L["down"].q.astype(np.int64)
+            e["down"] = np.concatenate([t2_matrix(dq[:, cc * chunk:(cc + 1) * chunk]).reshape(-1)
+                                        for cc in range(nch)])
             for nm in ("input", "inner", "post"):
                 e[nm] = np.asarray(L[nm], dtype=np.float32).view(np.uint32)
             self.layers.append(e)
@@ -144,14 +147,25 @@ class BitnetProgram:
         self._program()
 
     # ------------------------------------------------------------------ stream
-    def words(self, pos, tok, plen):
-        """Words of the host weight stream for one position, in program order."""
-        out = [self.embed[tok].view(np.uint32)]
+    def segments(self, pos, tok, plen):
+        """The host weight stream for one position, in program order, as
+        (uint32 words, kind) with kind 't2' (ternary, sent base-3) or 'raw'."""
+        C, D = self.C, self.D
+        nw = C * (D // 16)
+        out = [(self.embed[tok].view(np.uint32), "raw")]
         for e in self.layers:
-            out += [e["const"], e["input"], e["qkv"], e["inner"], e["o"], e["post"], e["ffn"], e["down"]]
+            out += [(e["const"], "raw"), (e["input"], "raw"), (e["qkv"], "t2"), (e["inner"], "raw"),
+                    (e["o"], "t2"), (e["post"], "raw")]
+            for c in range(self.nch):
+                b = c * (2 * nw + C)
+                out += [(e["ffn"][b:b + 2 * nw], "t2"), (e["ffn"][b + 2 * nw:b + 2 * nw + C], "raw")]
+            out += [(e["down"], "t2")]
         if pos + 1 >= plen:
-            out += [self.final_norm, self.cls_words]
+            out += [(self.final_norm, "raw"), (self.cls_words, "raw")]
         return out
+
+    def words(self, pos, tok, plen):
+        return [w for w, _ in self.segments(pos, tok, plen)]
 
     def words_per_token(self, sampled=True):
         n = self.D
@@ -163,19 +177,28 @@ class BitnetProgram:
 
     # ------------------------------------------------------------------ program
     def _program(self):
+        """Low-memory program: two full-width fp32 buffers (X residual, OUT),
+        norm weights applied in streamed chunks, FFN buffers inside OUT,
+        down_proj as column chunks accumulated into X (fits the 3B)."""
         D, I, nl, nh, hd, V, S, C, nch = self.D, self.I, self.nl, self.nh, self.hd, self.V, self.S, self.C, self.nch
+        NC = max(c for c in range(16, 513, 16) if D % c == 0)       # norm chunk
+        self.NC = NC
         sp = Alloc(8192)
-        X, XB, OUT = sp.take(D), sp.take(D), sp.take(D)
+        X, OUT = sp.take(D), sp.take(D)
+        H1, H3, WC = OUT, OUT + C, OUT + 2 * C                     # FFN, while OUT is dead
+        if 3 * C > D:
+            H1, H3, WC = sp.take(C), sp.take(C), sp.take(C)
         QH, KH, VH, T1, T2 = (sp.take(hd) for _ in range(5))
         RC = sp.take(2 * hd)
         RS = RC + hd
         ATT, VSB = sp.take(S), sp.take(S)
-        H1, H3, WC = sp.take(C), sp.take(C), sp.take(C)
+        WN = sp.take(NC)
         CONST, ONE = sp.take(8), sp.take(1)
         AMARR, SSARR = sp.take(nch), sp.take(nch)
         xa = Alloc(8192, align=16)
-        X0 = xa.take(max(D, I))
+        X0 = xa.take(D)
         XQ, XK, XV, XP = xa.take(hd), xa.take(hd), xa.take(hd), xa.take(S)
+        assert C <= D
         self.scratch_top, self.xbuf_top = sp.top, xa.top
         k_row = hd // 4 + 1
         blk = self.blk
@@ -191,13 +214,6 @@ class BitnetProgram:
         def scal(name, s, t=0, r=0, **kw):
             E(isa.OP_VOP, vop=Vv[name], s=s, t=t, r=r, n=1, **kw)
 
-        def rms_scale(src, n, inv_n=10, skip=0):
-            """s1 = rsqrt(mean(src^2) + eps)"""
-            vec("SUMSQ", 0, src, n, r=1, skip=skip)
-            scal("SMUL", 1, inv_n, r=1, skip=skip)
-            scal("SADD", 1, 11, r=1, skip=skip)
-            scal("SRSQRT", 1, r=1, skip=skip)
-
         def quant(src, n, xdst, qscale=13, nfp=0, skip=0, **kw):
             vec("ABSMAX", 0, src, n, r=2, nfp=nfp, skip=skip, **kw)
             scal("SRECIP", 2, r=3, skip=skip)
@@ -212,12 +228,26 @@ class BitnetProgram:
             E(isa.OP_MXU, base=RING, rows=rows, rwords=rwords, fmt=fmt, hdr=hdr, scale=scale,
               rscale=rscale, xbase=xbase, out=out, **kw)
 
-        def loop(kind, count, body):
+        def loop(kind, count, body, skip=0):
             start = len(P)
-            E(kind, count=count, len=0)
+            E(kind, count=count, len=0, skip=skip)
             body()
             n = len(P) - start - 1
-            P[start] = isa.encode(kind, count=count, len=n)
+            P[start] = isa.encode(kind, count=count, len=n, skip=skip)
+
+        def rmsnorm(src, dst, skip=0):
+            """dst = src * rsqrt(mean(src^2)+eps) * w, w streamed in NC-word chunks."""
+            vec("SUMSQ", 0, src, D, r=1, skip=skip)
+            scal("SMUL", 1, 10, r=1, skip=skip)
+            scal("SADD", 1, 11, r=1, skip=skip)
+            scal("SRSQRT", 1, r=1, skip=skip)
+            vec("MULS", dst, src, D, s=1, skip=skip)
+            E(isa.OP_SETH, hs_scr=NC, hs_xb=0, hs_sd=0, kvshift=0, ls_sd=0, skip=skip)
+
+            def body():
+                ring_load(WN, NC, skip=skip)
+                vec("MUL", dst, dst, NC, b=WN, dst_h=1, a_h=1, skip=skip)
+            loop(isa.OP_LOOP, D // NC, body, skip=skip)
 
         for r, v in ((10, 1.0 / D), (11, 1e-5), (12, 127.0), (13, 1.0 / 127),
                      (14, 1.0 / (127 * math.sqrt(hd))), (15, 1.0 / I)):
@@ -228,11 +258,8 @@ class BitnetProgram:
 
         def layer():
             ring_load(CONST, 8)
-            ring_load(OUT, D)                                         # input_layernorm -> OUT (free)
-            rms_scale(X, D)
-            vec("MULS", XB, X, D, s=1)
-            vec("MUL", XB, XB, D, b=OUT)
-            quant(XB, D, X0)
+            rmsnorm(X, OUT)                                           # input_layernorm
+            quant(OUT, D, X0)
             scal("SADD", 4, 0, r=8)                                   # s8 = activation scale of h
             E(isa.OP_SETH, hs_scr=hd, hs_xb=0, hs_sd=blk, kvshift=0, ls_sd=nh * blk)
 
@@ -270,23 +297,15 @@ class BitnetProgram:
                 E(isa.OP_MXU, base=kvb + self.vt_off, base_kv=1, rows=hd, rwfp=1, rstride=S // 4,
                   fmt=isa.FMT_I8, hdr=0, scale=4, xbase=XP // 16, out=OUT, head_h=1)
             loop(isa.OP_LOOP, nh, head)
-            # inner_attn_ln on OUT (weight -> XB, free now), then o_proj into X
-            ring_load(XB, D)
-            rms_scale(OUT, D)
-            vec("MULS", OUT, OUT, D, s=1)
-            vec("MUL", OUT, OUT, D, b=XB)
+            rmsnorm(OUT, OUT)                                         # inner_attn_ln, in place
             quant(OUT, D, X0)
             vec("SUM", 0, CONST + 3, 1, r=7)
-            ring_mxu(D, D // 16, X, scale=4, accum=1)
-            # post_attention_layernorm (weight -> OUT) -> h
-            ring_load(OUT, D)
-            rms_scale(X, D)
-            vec("MULS", XB, X, D, s=1)
-            vec("MUL", XB, XB, D, b=OUT)
-            quant(XB, D, X0)
+            ring_mxu(D, D // 16, X, scale=4, accum=1)                 # o_proj into the residual
+            rmsnorm(X, OUT)                                           # post_attention_layernorm
+            quant(OUT, D, X0)
             scal("SADD", 4, 0, r=8)
-            # FFN pass 1: per chunk gate/up, silu*up, ffn_layernorm weight, stats, spill
-            E(isa.OP_SETH, hs_scr=1, hs_xb=C, hs_sd=C, kvshift=0, ls_sd=0)
+            # FFN pass 1 (OUT is free now: H1/H3/WC live inside it)
+            E(isa.OP_SETH, hs_scr=1, hs_xb=0, hs_sd=C, kvshift=0, ls_sd=0)
 
             def chunk1():
                 vec("SUM", 0, CONST + 4, 1, r=7)
@@ -311,20 +330,18 @@ class BitnetProgram:
             scal("SMUL", 3, 12, r=3)                                  # 127 / max|w*g|
             scal("SMUL", 6, 13, r=4)
             scal("SMUL", 4, 5, r=4)                                   # dequant: max|w*g| * r / 127
+            vec("SUM", 0, CONST + 6, 1, r=7)
 
+            # FFN pass 2: per chunk, quantize with the global scale, down_proj column chunk
             def chunk2():
                 E(isa.OP_DMA, mode=isa.DMA_LOAD, base=self.spill, base_kv=1, local=H1, n=C)
-                vec("QUANT8", X0, H1, C, s=3, dst_h=1)
+                vec("QUANT8", X0, H1, C, s=3)
+                ring_mxu(D, C // 16, X, scale=4, accum=1)
             loop(isa.OP_LOOP, nch, chunk2)
-            vec("SUM", 0, CONST + 6, 1, r=7)
-            ring_mxu(D, I // 16, X, scale=4, accum=1)
         loop(isa.OP_LOOPL, nl, layer)
         # final norm + lm_head (only where a token is sampled)
-        ring_load(OUT, D, skip=1)
-        rms_scale(X, D, skip=1)
-        vec("MULS", XB, X, D, s=1, skip=1)
-        vec("MUL", XB, XB, D, b=OUT, skip=1)
-        quant(XB, D, X0, skip=1)
+        rmsnorm(X, OUT, skip=1)
+        quant(OUT, D, X0, skip=1)
         ring_mxu(V, self.cls_nw, 0, scale=4, rscale=0, fmt=self.cls_fmt, hdr=1, argmax=1, skip=1)
         E(isa.OP_END)
         assert len(P) <= 1024, len(P)

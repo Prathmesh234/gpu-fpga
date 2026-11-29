@@ -67,10 +67,10 @@ def collect_hessians(model, windows, batch=8):
     return {k: acc[k] / count[k] for k in acc}
 
 
-def gptq_quantize(w, H, wq: WeightQuant, block=128, damp=0.01, actorder=True,
-                  scale_dtype=np.float16) -> QTensor:
+def gptq_quantize(w, H, wq: WeightQuant, block=128, damp=0.01, actorder=True) -> QTensor:
     """GPTQ-quantize a float (out, in) matrix given the input Hessian H (in, in)."""
     assert wq.kind in ("int8", "int4") and wq.group != 0, "GPTQ: int8/int4, per row or group"
+    scale_dtype = np.dtype(wq.scale_dtype)
     W = np.array(w, dtype=np.float64)
     n_out, n_in = W.shape
     qmax = QMAX[wq.kind]

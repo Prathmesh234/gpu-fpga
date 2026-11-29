@@ -133,14 +133,15 @@ module tllm_top #(
     wire [31:0] ring_fill  = ring_written - ring_read;
     wire [23:0] ring_avail = (ring_fill > 32'h00FFFFFF) ? 24'hFFFFFF : ring_fill[23:0];
     reg         credit_valid; reg [15:0] credit_msg;
+    wire [31:0] ring_next = ring_read + {23'd0, (m_radv ? m_radv_len : d_radv_len)};
     always @(posedge sclk) begin
         credit_valid <= 1'b0;
         if (rst || ring_reset) ring_read <= 32'd0;
         else if (m_radv || d_radv) begin
-            ring_read <= ring_read + (m_radv ? m_radv_len : d_radv_len);
-            if ((ring_read[25:12]) != ((ring_read + (m_radv ? m_radv_len : d_radv_len)) >> 12)) begin
+            ring_read <= ring_next;
+            if (ring_read[25:12] != ring_next[25:12]) begin
                 credit_valid <= 1'b1;
-                credit_msg   <= {2'b10, ((ring_read + (m_radv ? m_radv_len : d_radv_len)) >> 12)};
+                credit_msg   <= {2'b10, ring_next[25:12]};
             end
         end
     end

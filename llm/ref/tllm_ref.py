@@ -198,6 +198,7 @@ class Machine:
                 h_sd = ((((H >> kvshift) & 0x1FFF) * hs_sd) + (L & 0x1FFF) * ls_sd) & 0x1FFFFF
                 skip = d["skip"] and (pos + 1) < plen
                 if trace:
+                    self.cur_L = L
                     trace(self, pc, d, pos, H)
                 if op == isa.OP_END and not skip:
                     break

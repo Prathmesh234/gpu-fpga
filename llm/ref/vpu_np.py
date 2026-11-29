@@ -17,7 +17,7 @@ class VpuNp:
     def execute(self, op, sp, xb, dst, a, b, n, ds, as_, bs, bswap, s, t):
         i = np.arange(n)
         ia = (a + i * as_) & 0x1FFF
-        ib = ((b + i * bs) ^ (1 if bswap else 0)) & 0x1FFF
+        ib = (b + ((i * bs) ^ (1 if bswap else 0))) & 0x1FFF
         idd = (dst + i * ds) & 0x1FFF
         A = sp[ia]
         B = sp[ib]
