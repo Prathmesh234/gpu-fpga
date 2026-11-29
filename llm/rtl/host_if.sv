@@ -201,7 +201,9 @@ module host_if (
                                 // mode 1 n = 16-byte base-3 groups (5n ring words)
                                 tmode  <= hargs[24];
                                 w_ring <= 1'b1;
-                                w_left <= hargs[24] ? ({rxd, hargs[47:32]} << 2) + {rxd, hargs[47:32]} : {rxd, hargs[47:32]};
+                                // add to (not replace) what earlier T commands still have to
+                                // write: their words may still be in the FIFO / unpacker
+                                w_left <= w_left + (hargs[24] ? ({rxd, hargs[47:32]} << 2) + {rxd, hargs[47:32]} : {rxd, hargs[47:32]});
                                 left   <= hargs[24] ? ({rxd, hargs[47:32]} << 4) : {rxd, hargs[47:32]};
                                 hs     <= ({rxd, hargs[47:32]} == 0) ? H_CMD : H_TDATA;
                             end

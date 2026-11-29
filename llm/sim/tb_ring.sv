@@ -117,6 +117,9 @@ module tb;
     $display("TIMEOUT: ctrl st %0d pc %0d unit %0d pos %0d; ring written %0d read %0d; sent %0d credit %0d; mxu busy %0d dma st %0d",
       dut.u_ctrl.st, dut.u_ctrl.pc, dut.u_ctrl.unit, dut.u_ctrl.pos, dut.ring_written, dut.ring_read,
       sent_words, credit_k, dut.u_mxu.busy, dut.u_dma.st);
+    $display("  host_if: hs %0d w_left %0d w_reserved %0d wf_cnt %0d w_issued %0d sd_valid %0d tmode %0d left %0d",
+      dut.u_host.hs, dut.u_host.w_left, dut.u_host.w_reserved, dut.u_host.wf_cnt, dut.u_host.w_issued,
+      dut.u_host.sd_valid, dut.u_host.tmode, dut.u_host.left);
     $finish; end
   initial forever begin #(2000000.0);
     $display("[%0t] pc %0d unit %0d pos %0d written %0d read %0d sent %0d", $time, dut.u_ctrl.pc, dut.u_ctrl.unit,
