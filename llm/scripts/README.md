@@ -25,6 +25,7 @@ Everything that talks to the board needs the right bitstream loaded
 |--------|------|
 | `board/stream_smoke.py [kmax]` | the tiny streamed model on the board vs the simulator (kmax 1 or 3) |
 | `board/spec_smoke.py none\|half\|oracle` | speculative verification on the board with no / half-right / oracle drafts; prints the passes needed |
+| `board/ring_readback.py [--groups N]` | raw and base-3 `T` payloads into the weight ring, read back with `R`: the host -> SDRAM write path without a model |
 | `board/unit_ops.py [--only PATTERN]` | 28 single-operation programs (VPU, MXU, DMA) on the board vs the simulator, bit for bit - to find which unit breaks, e.g. at a new clock frequency |
 
 `make board-test` runs all of them plus the stories260K check.
