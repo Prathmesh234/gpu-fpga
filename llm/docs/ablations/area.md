@@ -6,26 +6,27 @@ placing, and what was cut to keep it in?
 
 **Answer.** nextpnr-himbaechel stops finding a legal placement at about
 87-88% of the LUT positions (LUT4s and ALU carry cells share them). The chip
-went through three such walls; it now sits at **84.8%** (13,651 LUT4 + 3,930
+went through three such walls; it now sits at **85.0%** (13,665 LUT4 + 3,954
 ALU) with drafts in the prompt-finishing run, the 12.9 Mbaud link and the
-split classifier - and still closes at 114 MHz post-route against its 54 MHz
+split classifier - and closes at 117 MHz post-route against its 68 MHz
 target.
 
-## Current utilisation (bitstream tllm54h)
+## Current utilisation (bitstream tllm67, placement seed 3)
 
 | resource | used | of | % |
 |----------|------|----|---|
-| LUT4 | 13,651 | 20,736 | 65% |
-| ALU (carry chains, share LUT positions) | 3,930 | 15,552 | 25% |
-| LUT4 + ALU | 17,581 | 20,736 | 84.8% |
-| MUX2_LUT5 | 1,235 | 10,368 | 11% |
-| DFF | 8,680 | 15,552 | 55% |
+| LUT4 | 13,665 | 20,736 | 66% |
+| ALU (carry chains, share LUT positions) | 3,954 | 15,552 | 25% |
+| LUT4 + ALU | 17,619 | 20,736 | 85.0% |
+| MUX2_LUT5 | 1,158 | 10,368 | 11% |
+| DFF | 8,648 | 15,552 | 56% |
 | BSRAM (18 Kbit) | 34 | 46 | 73% |
 | RAM16SDP4 (LUT RAM) | 28 | 648 | 4% |
 | MULT18X18 | 19 | 48 | 39% |
 | MULT9X9 | 12 | 96 | 12% |
 
-Post-route Fmax 114.3 MHz (target 54 MHz; DSP paths are not timed).
+Post-route Fmax 116.7 MHz (target 68 MHz; DSP paths are not timed). The same
+netlist at 54 MHz (tllm54h) was 13,651 LUT4 + 3,930 ALU, 114 MHz post-route.
 
 ## The three walls
 
@@ -40,11 +41,38 @@ and 14% fewer ALU cells than before the feature (2.60k + 793). (A first
 measurement of 2.42k LUT was taken before the part-select fix below: the X
 bits let synthesis delete logic.)
 
+## A rewrite that did not pay: the ternary unpacker
+
+Standalone, `tern_unpack` measures 676 LUT + 10 ALU + 544 wide muxes, the
+biggest block for its job, so it looked like the next cut: each base-3 digit
+is two constant comparisons and a subtraction (no 256-entry table), and byte
+i of a 16-byte group always lands in bits 10i..10i+9 (no barrel shifters).
+The rewrite measured 131 LUT + 64 ALU standalone, passed `make sim-tern` and
+all four streamed full-chip simulations - and made the **chip** bigger:
+
+| unpacker | whole-chip synthesis (LUT / ALU / DFF) | placed (LUT4 + ALU) |
+|----------|-----------------------------------------|---------------------|
+| table + shifters (kept) | 9,468 / 3,484 / 8,480 | 17,619 |
+| digit arithmetic + fixed fields | 9,490 / 3,538 / 8,606 | 17,773 (+0.7%) |
+| table + fixed fields | 9,461 / 3,478 / 8,582 | not built |
+
+Standalone, the table's input is a module port, so yosys cannot make it a
+synchronous block-RAM read and builds it from LUTs; in the chip the input
+comes from a host_if register, the table becomes one block RAM, and the old
+module costs a fraction of its standalone size. The arithmetic version's
+bitstream also failed every streamed board test while passing unit_ops and a
+direct ring readback (`scripts/board/ring_readback.py`), so the cause sits in
+that placement rather than in the unpacker's logic; it was not isolated. Both
+rewrites were dropped.
+
 ## Lessons
 
 - Placement failure, not timing, is the limit on this part; check
   `LUT4 + ALU` against ~87% before adding features, and try another placement
   seed (`SEED=2`) when close to the wall.
+- Measure a cut in the whole chip (`yosys ... hierarchy -top tllm_top`), not
+  one module alone: block RAM inference depends on the registers around a
+  memory, so a standalone figure can be several times the real cost.
 - Narrowing a register needs every part-select reviewed: the first narrowing
   left `batch[PR_AW-1:0]` (bits that no longer existed), which read as X in
   simulation and hung both full-chip tests at the first prompt advance;
