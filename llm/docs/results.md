@@ -12,7 +12,8 @@ instruction-level reference (`ref/tllm_ref.py` with the bit-exact VPU model).
 | tiny BitNet-shaped (test) | — | ternary, streamed | 54 MHz | 10/10 tokens bit-exact | link-bound |
 | BitNet b1.58 large | 0.7B | ternary, streamed from host RAM (base-3, 137 MB + 25 MB lm_head per token) | 54 MHz | "The capital of France is the capital of": generated tokens = bit-exact reference | 174 s per prompt position, 206 s per generated token (link-bound: 784 KB/s) |
 
-| **BitNet b1.58 3B** | **3.3B** | ternary, streamed from host RAM (646 MB base-3 + 51 MB int4 lm_head per pass) | 54 MHz | **"The capital of France is Paris. It"** (3 tokens, 2668 s) | prompt (6 positions) in one 889 s pass; then 890 s per generated token (link-bound, as predicted) |
+| BitNet b1.58 3B (first run) | 3.3B | ternary, streamed from host RAM (646 MB base-3 + 51 MB int4 lm_head per pass) | 54 MHz | "The capital of France is Paris. It" (3 tokens, 2668 s) | prompt (6 positions) in one 889 s pass; then 890 s per generated token (link-bound, as predicted) |
+| **BitNet b1.58 3B** | **3.3B** | ternary, streamed (646 MB base-3 + 57.9 MB classifier: int8 ids < 4096, GPTQ int4 rest), 12.9 Mbaud, BitNet-xl drafts on the host, kmax 8 | 54 MHz | **"The capital of France is Paris. It is the largest city in France and the second largest city in Europe. It is the"** - 20/20 tokens = bit-exact reference | **20 tokens in 5 weight passes, 2746 s: 137 s/token** (549 s per pass; 2, 8, 2, 4, 4 tokens per pass) |
 
 **12.9 Mbaud link** (docs/link.md; bitstream tllm54f): stories260K 40/40
 bit-exact (upload 1.2 MB/s), tiny streamed model bit-exact at kmax 1 and 3
@@ -20,6 +21,25 @@ bit-exact (upload 1.2 MB/s), tiny streamed model bit-exact at kmax 1 and 3
 kmax 8, GPTQ classifier: **125 s per weight pass** (was 206 s), tokens
 [278, 7483, 310, 278] = the bit-exact reference (`ref/run_bitnet_ref.py
 --kmax 8 --cls-quant gptq-mse --vpu ref`, 68 s on the host).
+
+**The 3B run in detail** (bitstream tllm54h; `host/tllm_stream.py 3B "The
+capital of France is" 20 --kmax 8 --seq 32 --chunk 576 --ochunk 800 --draft
+xl --cls gptq-mse --cls-split 4096`): each pass streams the whole model once
+(704 MB at 1.29 MB/s = 549 s) and verifies the current token plus up to 7
+drafts that BitNet-xl (1.3B, float, on the host) proposed; the chip accepts
+the drafts that equal its own argmax and adds its next token.
+
+| pass | positions | drafts (xl) | chip emitted |
+|------|-----------|-------------|--------------|
+| 1 | 0-7 (prompt + 2 drafts) | " Paris" "," | " Paris" "." |
+| 2 | 7-14 | " It is the largest city in France" | all 7 + " and" |
+| 3 | 15-22 | " the capital of the French Republic." | " the" + " second" |
+| 4 | 17-24 | " largest city in the European Union." | " largest city in" + " Europe" |
+| 5 | 21-28 | ". It is also the capital of" | ". It is" + " the" |
+
+The tokens equal `ref/run_bitnet_ref.py 3B ... --lmchunk 512 --cls-quant
+gptq-mse --cls-split 4096 --vpu ref` (plain greedy decoding in the
+bit-exact system reference, 321 s on the host).
 
 **Bitstream tllm54h** (12.9M link, drafts in the prompt-finishing run,
 4-bit batch arithmetic; 113 MHz post-route at 54 MHz, 84.8% of LUT

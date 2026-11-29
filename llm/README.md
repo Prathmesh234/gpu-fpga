@@ -1,8 +1,11 @@
 # TLLM — LLM inference on a Tang Nano 20K
 
-**BitNet b1.58 3B on a $30 FPGA: "The capital of France is Paris."**
+**BitNet b1.58 3B on a $30 FPGA: 137 s per token, bit-exact.**
+"The capital of France is Paris. It is the largest city in France and the
+second largest city in Europe. It is the" - 20 tokens in 5 weight passes.
 The 3.3B-parameter model's weights live in the host Mac's RAM and stream over
-USB every pass; the FPGA does all the math.
+USB every pass (704 MB at 1.29 MB/s); the FPGA does all the math, verifying
+up to 7 drafts per pass that a small model on the host proposes.
 
 A purpose-built LLM accelerator for the Tang Nano 20K (Gowin GW2AR-18C: 20k
 LUT, 46 block RAMs, 8 MB in-package SDRAM), with the host Mac as the memory
@@ -69,7 +72,8 @@ receives token ids.
 | 6 | 12.9 Mbaud link (bridge rates measured) | — | **on board: 1290 KB/s; BitNet-large 125 s per pass (was 206 s), bit-exact** |
 | 7 | classifier: GPTQ int4 + int8 rows for the 4096 most frequent ids | — | 3B: +0.56% ppl, 96.3% argmax = fp32 (was +1.23%, 92.2%) for +0.9% bytes; RTL-verified |
 | 8 | drafts in the prompt-finishing run; host draft model (BitNet-xl) | — | RTL-verified; xl drafts predict 3.6-4.0 3B tokens per pass at kmax 8 |
-| 4 | **BitNet b1.58 3B** | host RAM, streamed | **on board: "The capital of France is Paris"; prompt in one 889 s pass, ~890 s/token (link-bound)** |
+| 4 | **BitNet b1.58 3B** | host RAM, streamed | on board: "The capital of France is Paris"; prompt in one 889 s pass, ~890 s/token (link-bound) |
+| 9 | **BitNet b1.58 3B, all of the above** | host RAM, streamed | **on board: 20 tokens in 5 passes, 137 s/token (6.5x), 20/20 = bit-exact reference** |
 
 Open items: a weight store faster than USB (a microSD card in the board's
 empty slot, SD 4-bit mode ~20 MB/s, would be ~15x the link); a longer 3B
