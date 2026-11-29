@@ -62,11 +62,14 @@ class QTensor:
 
     q:     float32 array of integers in [-qmax, qmax], shape (out, in)
            (float32 so BLAS can be used; values are exact integers)
-    scale: float32 array, shape (out or 1, n_groups); group size = in // n_groups
+    scale: float32 array, shape (out or 1, n_groups)
+    group: group size along `in`; group j covers inputs [j*group, (j+1)*group),
+           the last group may be partial (in % group != 0, e.g. hidden_dim 172)
     """
     q: np.ndarray
     scale: np.ndarray
     kind: str
+    group: int
 
     @property
     def qmax(self):
@@ -76,16 +79,15 @@ class QTensor:
     def shape(self):
         return self.q.shape
 
-    @property
-    def group_size(self):
-        return self.q.shape[1] // self.scale.shape[1]
+    def scale_per_input(self, rows=None):
+        """Scales expanded to one per weight element: (rows or out or 1, in)."""
+        s = self.scale if (rows is None or self.scale.shape[0] == 1) else self.scale[rows]
+        return np.repeat(s, self.group, axis=-1)[..., :self.q.shape[1]]
 
     def dequant(self, rows=None):
         """Float32 weights q * s (optionally only the given rows, e.g. an embedding lookup)."""
         q = self.q if rows is None else self.q[rows]
-        s = self.scale if (rows is None or self.scale.shape[0] == 1) else self.scale[rows]
-        g = self.group_size
-        return (q.reshape(*q.shape[:-1], -1, g) * s[..., None]).reshape(q.shape).astype(np.float32)
+        return (q * self.scale_per_input(rows)).astype(np.float32)
 
     def storage_bytes(self, scale_bytes=2):
         """Bytes to store this tensor packed (bits/weight from BITS) plus fp16 scales."""
@@ -97,25 +99,28 @@ def quantize_weight(w, wq: WeightQuant, scale_dtype=np.float16) -> QTensor:
     """Quantize a float (out, in) matrix according to `wq` (see module docstring)."""
     w = np.asarray(w, dtype=np.float32)
     n_out, n_in = w.shape
-    if wq.group == 0:
-        blocks = w.reshape(1, 1, -1)                         # one block: whole tensor
-    elif wq.group is None:
-        blocks = w.reshape(n_out, 1, n_in)                   # one block per row
-    else:
-        assert n_in % wq.group == 0, f"in dim {n_in} not divisible by group {wq.group}"
-        blocks = w.reshape(n_out, n_in // wq.group, wq.group)
+    if wq.group == 0:                                        # one block: whole tensor
+        group, blocks = n_in, w.reshape(1, 1, -1)
+    elif wq.group is None:                                   # one block per row
+        group, blocks = n_in, w.reshape(n_out, 1, n_in)
+    else:                                                    # row split in groups
+        group = min(wq.group, n_in)
+        n_groups = -(-n_in // group)
+        pad = n_groups * group - n_in                        # zero-pad a partial last group
+        blocks = np.pad(w, ((0, 0), (0, pad))).reshape(n_out, n_groups, group)
     a = np.abs(blocks.astype(np.float64))
-    if wq.kind == "ternary":
-        stat = a.mean(axis=-1)                               # absmean (BitNet b1.58)
-    else:
-        stat = a.max(axis=-1) / QMAX[wq.kind]                # absmax / qmax
+    if wq.kind == "ternary":                                 # absmean (BitNet b1.58)
+        count = np.full(a.shape[1], a.shape[2], dtype=np.float64)
+        if wq.group not in (None, 0):
+            count[-1] = n_in - (a.shape[1] - 1) * group      # real elements in last group
+        stat = a.sum(axis=-1) / count
+    else:                                                    # absmax / qmax
+        stat = a.max(axis=-1) / QMAX[wq.kind]
     scale = np.maximum(stat, EPS).astype(scale_dtype).astype(np.float32)
-    qmax = QMAX[wq.kind]
-    if wq.group == 0:
-        q = np.clip(np.rint(w / scale[0, 0]), -qmax, qmax)
-    else:
-        q = np.clip(np.rint(blocks / scale[..., None]), -qmax, qmax).reshape(n_out, n_in)
-    return QTensor(q=q.astype(np.float32), scale=scale, kind=wq.kind)
+    qt = QTensor(q=w, scale=scale, kind=wq.kind, group=group)
+    s = qt.scale_per_input()                                 # (out or 1, in)
+    qt.q = np.clip(np.rint(w / s), -qt.qmax, qt.qmax).astype(np.float32)
+    return qt
 
 
 def quantize_act(x, qmax=ACT_QMAX):
@@ -172,13 +177,14 @@ def qlinear(x, w, act_bits=8):
         acc = int_matmul(xq, w.q, ACT_QMAX, w.qmax)              # (T, N) exact
         y = (acc * w.scale[:, 0].astype(np.float64)) * sx.astype(np.float64)
     else:
-        g = w.group_size
+        g = w.group
+        assert g * ACT_QMAX * w.qmax < _F32_EXACT, "group partial sums must be fp32-exact"
         y = np.zeros((x2.shape[0], w.q.shape[0]), dtype=np.float32)
         for j in range(n_groups):
-            sl = slice(j * g, (j + 1) * g)
-            part = int_matmul(xq[:, sl], w.q[:, sl], ACT_QMAX, w.qmax).astype(np.float32)
-            part *= w.scale[:, j]                                 # exact ints * fp16 scale
-            y += part
+            sl = slice(j * g, min((j + 1) * g, k))
+            part = xq[:, sl] @ w.q[:, sl].T                       # exact int partial sums
+            part *= w.scale[:, j]                                 # times fp16 group scale
+            y += part                                             # fp32 accumulate
         y = y.astype(np.float64) * sx.astype(np.float64)
     return y.astype(np.float32).reshape(*lead, -1)
 
