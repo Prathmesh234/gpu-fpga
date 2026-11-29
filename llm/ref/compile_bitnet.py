@@ -57,7 +57,8 @@ def t2_matrix(q):
 
 
 class BitnetProgram:
-    def __init__(self, model, max_seq=64, chunk=512, cls_fmt=isa.FMT_I4, kmax=1, o_chunk=None, lm_chunk=None):
+    def __init__(self, model, max_seq=64, chunk=512, cls_fmt=isa.FMT_I4, kmax=1, o_chunk=None, lm_chunk=None,
+                 cls_quant="absmax"):
         cfg = model.cfg
         self.model, self.cfg = model, cfg
         D, I, nl, nh, hd = cfg.hidden, cfg.intermediate, cfg.n_layers, cfg.n_heads, cfg.head_size
@@ -152,7 +153,12 @@ class BitnetProgram:
                 e[nm] = np.asarray(L[nm], dtype=np.float32).view(np.uint32)
             self.layers.append(e)
         self.final_norm = np.asarray(model.final_norm, dtype=np.float32).view(np.uint32)
-        qcls, scls = quant_rows(model.embed, cls_fmt)
+        if cls_quant == "absmax":                 # round to nearest, s = absmax / qmax
+            qcls, scls = quant_rows(model.embed, cls_fmt)
+        else:                                     # models/cls_quant.py: "mse" or "gptq-mse"
+            from cls_quant import classifier_rows
+            qcls, scls = classifier_rows(model, "int4" if cls_fmt == isa.FMT_I4 else "int8", cls_quant)
+        self.cls_quant = cls_quant
         self.cls_words, self.cls_nw = pack_rows(qcls, cls_fmt, scls)
         self.embed = model.embed.astype(np.float32)
         if kmax > 1:
