@@ -1,7 +1,7 @@
 """Download the models and datasets used by the llm/ host-side studies.
 
 Everything lands under llm/cache/ (gitignored), one directory per source.
-Revisions are pinned so the numbers in llm/docs/models.md are reproducible.
+Revisions are pinned so the numbers in docs/models/ and docs/ablations/ are reproducible.
 
     .venv/bin/python tllm/models/fetch.py tinyllamas tokenizer tinystories \
         tinystories-train llama2c-src

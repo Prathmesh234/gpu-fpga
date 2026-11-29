@@ -118,11 +118,13 @@ SETH_FIELDS = {"hs_scr": (118, 106), "hs_xb": (105, 93), "hs_sd": (92, 72), "kvs
 #   (strictly greater key wins, so the first maximum in row order is kept);
 #   with head_h the row index is offset by H*hs_scr (lm_head in row chunks);
 #   a ring-mode argmax also adds `rstride` (unused for ring reads) to the index.
-# Speculative verification: in generation, a run covers the current token
-#   plus the host's drafts (BATCH = 1 + ndrafts). END accepts the longest
-#   prefix of drafts that equal the chip's own argmax at the previous
-#   position, emits those drafts and the argmax after them, and advances POS
-#   by the number of emitted tokens.
+# Speculative verification (host command 'V 1'): every token-emitting run -
+#   each generation run and the run that ends the prompt - covers the current
+#   token plus the host's drafts ('D' command; BATCH = 1 + ndrafts, or the
+#   prompt's remaining tokens + ndrafts). END accepts the longest prefix of
+#   drafts that equal the chip's own argmax at the previous position, emits
+#   those drafts and the argmax after them, sends 0xFFFE, and continues at
+#   the newest token. The output equals plain greedy decoding.
 # SETK kmax: the largest prefill batch the program supports (default 1).
 #   Each run starts with BATCH = min(KMAX, PLEN - POS) while inside the prompt,
 #   else 1; END advances POS by BATCH. SKIP_PROMPT skips while
@@ -188,8 +190,24 @@ def sv_localparams():
     return "\n".join(out) + "\n"
 
 
+def markdown():
+    """Field tables for docs/isa.md (kept in sync by regenerating)."""
+    names = {OP_VOP: "VOP", OP_MXU: "MXU", OP_DMA: "DMA", OP_SETS: "SETS", OP_SETH: "SETH",
+             OP_LOOP: "LOOP / LOOPL / LOOPK", OP_SETK: "SETK"}
+    out = ["| field | bits |", "|-------|------|"]
+    out += [f"| {k} | {m}:{l} |" for k, (m, l) in COMMON.items()]
+    for op, name in names.items():
+        out += ["", f"**{name}** (opcode 0x{op:02X})", "", "| field | bits |", "|-------|------|"]
+        out += [f"| `{k}` | {m}:{l} |" for k, (m, l) in FIELDS_BY_OP[op].items()]
+    return "\n".join(out) + "\n"
+
+
 if __name__ == "__main__":
-    from tllm import paths
-    p = paths.INCLUDE / "isa_fields.svh"
-    p.write_text(sv_localparams())
-    print("wrote", p)
+    import sys
+    if "--markdown" in sys.argv:
+        print(markdown())
+    else:
+        from tllm import paths
+        p = paths.INCLUDE / "isa_fields.svh"
+        p.write_text(sv_localparams())
+        print("wrote", p)

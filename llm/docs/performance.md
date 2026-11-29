@@ -1,0 +1,56 @@
+# Performance model
+
+Two measured bandwidths decide everything:
+
+- **SDRAM**: one 32-bit word per clock - 216 MB/s at the chip's 54 MHz
+  (278 MB/s measured at 72 MHz, docs/ablations/sdram_clock.md);
+- **host -> FPGA link**: 1.29 MB/s (12.9 Mbaud, docs/ablations/link_rates.md).
+
+The MXU consumes one weight word per clock, so for a resident model compute
+and memory are the same number: weight words per token / clock rate, plus the
+VPU's work (~25% for small models).
+
+## Per model
+
+| model | regime | bytes per token or pass | bound | measured |
+|-------|--------|-------------------------|-------|----------|
+| stories260K int8 | resident | 273 KB/token | SDRAM + VPU | 406 tok/s |
+| stories15M int4 | resident | 7.8 MB/token | SDRAM | 24.2 tok/s |
+| BitNet-large | streamed | 161.4 MB/pass | link | 125 s per pass |
+| BitNet 3B | streamed | 704.2 MB/pass | link | 549 s per pass; 137 s/token with xl drafts |
+
+## Where the time goes in a 3B pass
+
+| component | time per pass | share |
+|-----------|---------------|-------|
+| link: 704 MB at 1.29 MB/s | 546 s | 99.5% |
+| MXU: 3.2 G weights / 16 per word / 54 MHz, x up to 8 positions | ~30 s at kmax 8 (overlapped with streaming) | hidden |
+| VPU, DMA, control | a few seconds | hidden |
+| host: draft model (xl, 7 drafts) + round trip | ~7 s | ~1% |
+
+The chip waits for the link more than 95% of every pass, which is why more
+positions per pass (docs/speculative.md) is almost free and faster units
+would not help the 3B at all.
+
+## Levers for the 3B
+
+| lever | status | effect |
+|-------|--------|--------|
+| prefill: the prompt in one pass | done | first token in 1 pass instead of one per prompt token |
+| speculative verification + drafts in the prompt-finishing run | done | 2.3-4.0 tokens per pass |
+| a host draft model (BitNet-xl) | done | ~10% more tokens per pass than BitNet-large |
+| link at the bridge's real 12.9 Mbaud | done | 1.65x (890 -> 549 s per pass) |
+| fewer bits per weight | measured, not worth it | an entropy coder would save at most 2.1% (docs/ablations/weight_entropy.md) |
+| classifier format | done | the best accuracy for +0.9% bytes (docs/ablations/classifier.md) |
+| **a faster weight store: microSD** | open, needs a card in the board's empty slot | SD 4-bit mode ~20 MB/s: ~15x the link, ~35 s per 3B pass |
+| kmax 16 | not worth it yet | ~10% more tokens per pass at the measured acceptance |
+| longer context than 32 | open | the int8 KV cache fills the SDRAM; offloading old KV rows to the host costs ~3 s per token over the 54 KB/s return path, hidden behind a 549 s pass |
+
+## Levers for the resident models
+
+- 72 MHz instead of 54 MHz (+33%): the SDRAM runs clean at 72 MHz, but a
+  72 MHz chip build computes wrong results although post-route timing passes
+  (DSP paths are untimed by nextpnr) - docs/bringup.md.
+- A phase-shifted SDRAM clock for 90-108 MHz (+25-50% bandwidth).
+- stories15M at int8 with a 4096-id classifier: better accuracy (+0.45% ppl
+  instead of +37%) at about the same bytes per token.
