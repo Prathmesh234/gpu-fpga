@@ -93,6 +93,35 @@ def lookup_drafts(seq, k, nmax=4):
     return []
 
 
+class DraftModel:
+    """A small model on the host proposing drafts (it only guesses: the
+    FPGA's model decides every token). Kept in sync with the accepted text;
+    its KV cache is position-indexed, so a rejected draft is simply
+    overwritten next time."""
+    def __init__(self, which, max_len):
+        import bitnet
+        self.m = bitnet.Bitnet(which)
+        self.cache = self.m.new_cache(max_len)
+        self.seq = []
+
+    def propose(self, seq, k):
+        if k <= 0:
+            return []
+        p = 0
+        while p < min(len(self.seq), len(seq)) and self.seq[p] == seq[p]:
+            p += 1
+        p = min(p, len(seq) - 1)                       # recompute at least the last token
+        logits = self.m.forward(np.array([seq[p:]]), self.cache, p)[0, -1]
+        self.seq = list(seq)
+        out = []
+        for _ in range(k):
+            t = int(np.argmax(logits))
+            out.append(t)
+            logits = self.m.forward(np.array([[t]]), self.cache, len(self.seq))[0, 0]
+            self.seq.append(t)
+        return out
+
+
 class Board:
     def __init__(self):
         from ftdi_usb import UsbPort
@@ -139,7 +168,8 @@ def main():
     seq = int(a[a.index("--seq") + 1]) if "--seq" in a else 64
     kmax = int(a[a.index("--kmax") + 1]) if "--kmax" in a else 1
     chunk = int(a[a.index("--chunk") + 1]) if "--chunk" in a else 512
-    spec = "--spec" in a                    # speculative verification with prompt-lookup drafts
+    spec = "--spec" in a or "--draft" in a  # speculative verification
+    draft_name = a[a.index("--draft") + 1] if "--draft" in a else None   # host draft model (else prompt lookup)
     lm_chunk = int(a[a.index("--lmchunk") + 1]) if "--lmchunk" in a else (512 if spec else None)
     ochunk = int(a[a.index("--ochunk") + 1]) if "--ochunk" in a else None
     import bitnet
@@ -147,6 +177,7 @@ def main():
     sp = bitnet.sp_tokenizer()
     ptoks = [bitnet.BOS] + sp.encode(prompt)
     prog = BitnetProgram(model, max_seq=seq, kmax=kmax, chunk=chunk, o_chunk=ochunk, lm_chunk=lm_chunk)
+    drafter = DraftModel(draft_name, seq + kmax) if draft_name else None
     plan = StreamPlan(prog)
     print(f"layout: ring {prog.ring_size} words @ {prog.ring_base}, kv @ {prog.kv_base}, slots {prog.slots} x{kmax}, "
           f"scratch {prog.scratch_top}, xbuf {prog.xbuf_top}; wire bytes/token: "
@@ -203,7 +234,8 @@ def main():
                 break
             pos = len(seq_toks) - 1                            # the newest token is this run's current token
             if spec:
-                drafts = lookup_drafts(seq_toks, kmax - 1)[:max(0, seq - len(seq_toks))]
+                k = min(kmax - 1, max(0, seq - len(seq_toks)))
+                drafts = drafter.propose(seq_toks, k) if drafter else lookup_drafts(seq_toks, k)
                 b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
             batch = 1 + len(drafts)
             run_toks = [seq_toks[pos]] + drafts
