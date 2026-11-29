@@ -1,5 +1,9 @@
 # Tang Nano 20K GPU
 
+> **Also in this repository: [`llm/`](llm/README.md)** - TLLM, an LLM inference
+> chip for the same board that runs BitNet b1.58 3B (3.3B parameters) at 137 s per
+> token, bit-exact, with the weights streamed from the host's RAM.
+
 ## Phase 3 SRAM and UART DMA
 
 The FPGA now exposes 4096×16-bit synchronous SRAM through three UART commands:
