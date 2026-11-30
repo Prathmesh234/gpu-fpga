@@ -133,7 +133,7 @@ module tllm_top #(
     wire m_start; wire [20:0] m_base; wire [15:0] m_rows, m_rstride; wire [9:0] m_rwords, m_xbase;
     wire [1:0] m_fmt; wire m_hdr, m_argmax, m_accum, m_ring; wire [31:0] m_xscale, m_rscale; wire [12:0] m_out;
     wire [13:0] m_ncols; wire m_done, m_busy; wire [15:0] m_samp; wire [31:0] m_samp_key;
-    wire spec_en, dr_we, dr_valid; wire [2:0] dr_waddr; wire [15:0] dr_wdata; wire [3:0] dr_nd;
+    wire spec_en, spec_all, dr_we, dr_valid; wire [2:0] dr_waddr; wire [15:0] dr_wdata; wire [3:0] dr_nd;
     wire m_sd_valid; wire [20:0] m_sd_addr; wire [8:0] m_sd_len; wire m_radv; wire [8:0] m_radv_len;
     wire [9:0] m_xb_raddr; wire m_sp_we; wire [12:0] m_sp_waddr; wire [31:0] m_sp_wdata;
     wire d_start; wire [3:0] d_mode; wire [20:0] d_addr; wire [13:0] d_local, d_n; wire [15:0] d_stride;
@@ -186,7 +186,7 @@ module tllm_top #(
         .m_fmt(m_fmt), .m_hdr(m_hdr), .m_xscale(m_xscale), .m_rscale(m_rscale), .m_xbase(m_xbase),
         .m_out(m_out), .m_argmax(m_argmax), .m_accum(m_accum), .m_ncols(m_ncols), .m_ring(m_ring),
         .m_done(m_done), .m_samp(m_samp), .m_samp_key(m_samp_key),
-        .spec_en(spec_en), .dr_we(dr_we), .dr_waddr(dr_waddr), .dr_wdata(dr_wdata),
+        .spec_en(spec_en), .spec_all(spec_all), .dr_we(dr_we), .dr_waddr(dr_waddr), .dr_wdata(dr_wdata),
         .dr_valid(dr_valid), .dr_nd(dr_nd),
         .d_start(d_start), .d_mode(d_mode), .d_addr(d_addr), .d_local(d_local), .d_n(d_n),
         .d_stride(d_stride), .d_fmt(d_fmt), .d_sval(d_sval), .d_pos(d_pos), .d_ring(d_ring), .d_done(d_done),
@@ -248,7 +248,7 @@ module tllm_top #(
         .stats({cyc_dma, cyc_mxu, cyc_vpu, cyc_total}),
         .im_we(im_we), .im_waddr(im_waddr), .im_wdata(im_wdata),
         .pr_we(pr_we), .pr_waddr(pr_waddr), .pr_wdata(pr_wdata),
-        .spec_en(spec_en), .dr_we(dr_we), .dr_waddr(dr_waddr), .dr_wdata(dr_wdata), .dr_valid(dr_valid), .dr_nd(dr_nd),
+        .spec_en(spec_en), .spec_all(spec_all), .dr_we(dr_we), .dr_waddr(dr_waddr), .dr_wdata(dr_wdata), .dr_valid(dr_valid), .dr_nd(dr_nd),
         .ring_base(ring_base), .ring_lg(ring_lg), .ring_reset(ring_reset), .ring_written(ring_written),
         .sd_valid(h_sd_valid), .sd_ready(sd_ready && grant_h), .sd_we(h_sd_we), .sd_addr(h_sd_addr),
         .sd_len(h_sd_len), .sd_rvalid(sd_rvalid && rd_tag == T_HOST), .sd_rdata(sd_rdata),

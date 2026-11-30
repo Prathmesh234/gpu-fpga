@@ -1,10 +1,18 @@
 `timescale 1ns/1ps
-// Streamed-weights system test (vectors from hw/sim/vectors/gen_ring_test.py).
-// The host side is modelled at the byte level: bytes are forced onto the UART
-// receiver's output (1 byte / 4 clocks) so the 150 KB stream simulates in
-// reasonable time; the reply path is the real UART TX. Before each 'T'
-// command the host waits until the ring has room according to the credits it
-// has received (credit k = k*4096 ring words consumed).
+// Streamed-weights system test (vectors from hw/sim/vectors/gen_ring_test.py,
+// gen_spec_test.py, gen_hostkv_test.py). The host side is modelled at the byte
+// level: bytes are forced onto the UART receiver's output (1 byte / 4 clocks)
+// so the 150 KB stream simulates in reasonable time; the reply path is the
+// real UART TX. Before each 'T' command the host waits until the ring has room
+// according to the credits it has received (credit k = k*4096 ring words
+// consumed).
+//
+// build/ring_t/stream.hex, one record per line pair:
+//   <ring words> <n> / n command bytes   send (ring words > 0 for 'T')
+//   ffffff <n>                          wait until n tokens have arrived
+//   fffffe <n>                          wait until n runs have ended (0xFFFE markers)
+//   fffffd <n> <c> / c bytes / n bytes  send a c-byte command (an 'R'), expect
+//                                       exactly these n raw reply bytes
 module tb;
   reg clk = 0; always #6.944 clk = ~clk;
   localparam integer BAUD = 8_000_000;
@@ -20,14 +28,23 @@ module tb;
     .we_n(wen), .ba(ba), .a(a), .dqm(dqm), .dq(dq));
 
   // ---- byte injection ----
+  // INJ_GAP: idle clocks after each byte (default 2: 1 byte / 4 clocks). INJ_JITTER:
+  // also a random pause of up to INJ_JITTER clocks before ~1 byte in 64, like the
+  // gaps between USB packets (the board sees ~52 clocks per byte, with such gaps)
+`ifndef INJ_GAP
+`define INJ_GAP 2
+`endif
   reg [7:0] inj_d = 0; reg inj_v = 0;
   initial begin force dut.rxd = inj_d; force dut.rxv = inj_v; end
   task sendb(input [7:0] b); begin
-    @(negedge clk); inj_d = b; inj_v = 1; @(negedge clk); inj_v = 0; repeat (2) @(negedge clk);
+`ifdef INJ_JITTER
+    if (($random & 63) == 0) repeat ($unsigned($random) % `INJ_JITTER) @(negedge clk);
+`endif
+    @(negedge clk); inj_d = b; inj_v = 1; @(negedge clk); inj_v = 0; repeat (`INJ_GAP) @(negedge clk);
   end endtask
 
   // ---- reply path: real UART bytes -> 16-bit messages ----
-  reg [7:0] rb [0:1023]; integer nrb = 0;
+  reg [7:0] rb [0:65535]; integer nrb = 0;
   initial begin : rxp
     integer i; reg [7:0] b;
     forever begin
@@ -40,11 +57,13 @@ module tb;
 `define RAWB 1
 `endif
   integer ntok = 0, credit_k = 0, done_flag = 0, mi = `RAWB;   // raw reply bytes first ('q', and 'v' in spec tests)
+  integer nmark = 0;            // runs ended (0xFFFE)
+  integer raw_mode = 0;         // an 'R' reply is arriving: raw bytes, not messages
   reg [15:0] toks [0:255];
   always @(nrb) begin
-    while (mi + 1 < nrb) begin
+    while (!raw_mode && mi + 1 < nrb) begin
       if ({rb[mi+1], rb[mi]} == 16'hFFFF) done_flag = 1;
-      else if ({rb[mi+1], rb[mi]} == 16'hFFFE) ;             // end of a speculative run
+      else if ({rb[mi+1], rb[mi]} == 16'hFFFE) nmark = nmark + 1;   // end of a speculative run
       else if (rb[mi+1][7]) credit_k = {rb[mi+1][5:0], rb[mi]};
       else begin toks[ntok] = {rb[mi+1], rb[mi]}; ntok = ntok + 1;
                  $display("[%0t] token %0d = %0d", $time, ntok, {rb[mi+1], rb[mi]}); $fflush; end
@@ -54,6 +73,7 @@ module tb;
 
   // ---- stream file ----
   integer fd, nwords, len, k, sent_words = 0, rc, b, nrec = 0, err = 0, ngen;
+  integer clen, raw_base, rd_err = 0, nreads = 0;
   localparam integer RING = 1 << `RING_LG;
   reg [15:0] expv [0:255];
   initial begin
@@ -72,6 +92,29 @@ module tb;
         wait (ntok >= len);
         continue;
       end
+      if (nwords == 24'hfffffe) begin
+        // host waits until the chip has finished n runs (long-context mode)
+        wait (nmark >= len);
+        continue;
+      end
+      if (nwords == 24'hfffffd) begin
+        // a read: every message so far parsed, then the reply bytes are raw
+        rc = $fscanf(fd, "%h", clen);
+        wait (mi == nrb);
+        raw_mode = 1; raw_base = nrb;
+        for (k = 0; k < clen; k = k + 1) begin rc = $fscanf(fd, "%h", b); sendb(b[7:0]); end
+        wait (nrb >= raw_base + len);
+        for (k = 0; k < len; k = k + 1) begin
+          rc = $fscanf(fd, "%h", b);
+          if (rb[raw_base + k] !== b[7:0]) begin
+            if (rd_err < 8) $display("read %0d byte %0d: got %02x exp %02x", nreads, k, rb[raw_base + k], b[7:0]);
+            rd_err = rd_err + 1;
+          end
+        end
+        nreads = nreads + 1;
+        mi = raw_base + len; raw_mode = 0;
+        continue;
+      end
       // flow control: never more than RING words ahead of what was consumed
       if (nwords > 0) begin
         while (sent_words + nwords > credit_k * 4096 + RING) @(negedge clk);
@@ -87,8 +130,9 @@ module tb;
     for (k = 0; k < ngen; k = k + 1) if (toks[k] !== expv[1+k]) begin
       err = err + 1; $display("token %0d: got %0d exp %0d", k, toks[k], expv[1+k]);
     end
-    $display("%0d tokens, %0d errors, last credit %0d, sdram model errs %0d", ntok, err, credit_k, mem.errors);
-    if (err == 0 && ntok >= ngen && mem.errors == 0) $display("PASS"); else $display("FAIL");
+    $display("%0d tokens, %0d errors, last credit %0d, sdram model errs %0d; %0d reads, %0d wrong bytes",
+             ntok, err, credit_k, mem.errors, nreads, rd_err);
+    if (err == 0 && ntok >= ngen && mem.errors == 0 && rd_err == 0) $display("PASS"); else $display("FAIL");
     $finish;
   end
   integer tfd; initial tfd = $fopen("build/ring_t/rtl_trace.txt", "w");
@@ -99,29 +143,6 @@ module tb;
     $fdisplay(tfd, "%0d %0d %0d %0d %0d %08x %08x s1=%08x s10=%08x s11=%08x", dut.u_ctrl.pos, dut.u_ctrl.L,
               dut.u_ctrl.H, dut.u_ctrl.pc, dut.ring_read, csum(0, 64), csum(64, 64),
               dut.u_ctrl.sreg[1], dut.u_ctrl.sreg[10], dut.u_ctrl.sreg[11]);
-  integer nmw = 0;
-  always @(posedge clk) if (dut.u_mxu.sp_we && nmw < 400) begin
-    nmw = nmw + 1;
-    if (nmw >= 49 && nmw <= 66) $display("[%0t] mxu write #%0d addr %0d data %08x (unit %0d, pc %0d, H %0d)", $time, nmw,
-      dut.u_mxu.sp_waddr, dut.u_mxu.sp_wdata, dut.u_ctrl.unit, dut.u_ctrl.pc, dut.u_ctrl.H);
-  end
-  always @(posedge clk) if (dut.u_ctrl.st == 4'd6 && (dut.u_ctrl.pc == 56 || dut.u_ctrl.pc == 70) && dut.u_ctrl.pos == 0)
-    $display("[%0t] issue pc %0d H %0d: mxu writes so far %0d", $time, dut.u_ctrl.pc, dut.u_ctrl.H, nmw);
-  reg dumped2 = 0; integer dd; integer tfd2; initial tfd2 = $fopen("build/ring_t/rtl_ring.txt", "w");
-  always @(posedge clk) if (!dumped2 && dut.u_ctrl.st == 4'd6 && dut.u_ctrl.pc == 71 && dut.u_ctrl.pos == 0 && dut.u_ctrl.H == 0) begin
-    dumped2 = 1;
-    $write("RTL VT words:");
-    for (dd = 0; dd < 16; dd = dd + 1) $write(" %08x", mem.mem[528 + 80 + dd * 4]);
-    $display("");
-    for (dd = 0; dd < 1200; dd = dd + 1) $fdisplay(tfd2, "%08x", mem.mem[2048 + dd]);
-    $display("RTL VS[0]: %08x s4 %08x  XP word: %08x %08x %08x %08x", mem.mem[528 + 144], dut.u_ctrl.sreg[4],
-             dut.xb0[`XPW], dut.xb1[`XPW], dut.xb2[`XPW], dut.xb3[`XPW]);
-  end
-  reg dumped = 0; integer qq;
-  always @(posedge clk) if (!dumped && dut.u_ctrl.st == 4'd6 && dut.u_ctrl.pc == 72) begin
-    dumped = 1;
-    for (qq = 64; qq < 128; qq = qq + 1) $write("%08x%s", dut.scratch[qq], (qq % 8 == 7) ? "\n" : " ");
-  end
   initial begin #(`TIMEOUT_US * 1000.0);
     $display("TIMEOUT: ctrl st %0d pc %0d unit %0d pos %0d; ring written %0d read %0d; sent %0d credit %0d; mxu busy %0d dma st %0d",
       dut.u_ctrl.st, dut.u_ctrl.pc, dut.u_ctrl.unit, dut.u_ctrl.pos, dut.ring_written, dut.ring_read,

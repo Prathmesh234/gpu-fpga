@@ -26,19 +26,19 @@ SIM       := build/sim
 .NOTPARALLEL:
 .PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system bitstream54 \
         sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd \
-        sim-resident sim-streamed sim-prefill sim-spec sim-spec-split \
-        isa bitstream flash board-test
+        sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-hostkv \
+        isa bitstream flash board-test board-soak
 
 help:
 	@grep -E '^#   make' Makefile | sed 's/^#   //'
 	@echo; echo "RTL tests: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd"
-	@echo "           sim-resident sim-streamed sim-prefill sim-spec sim-spec-split"
+	@echo "           sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-hostkv"
 
 test: test-python test-rtl
 test-quick: test-python rtl-units
 test-rtl: rtl-units rtl-system
 rtl-units: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-baudmeter sim-hostrd sim-fp32 sim-vpu
-rtl-system: sim-resident sim-streamed sim-prefill sim-spec sim-spec-split
+rtl-system: sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-hostkv
 
 test-python:
 	$(PY) -m pytest -q
@@ -94,19 +94,23 @@ sim-resident:                     # stories260K resident in SDRAM, 3 tokens
 
 sim-streamed:                     # tiny model streamed through the UART/ring, kmax 1
 	$(PY) hw/sim/vectors/gen_ring_test.py 3 13 1
-	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DXPW=7,streamed)
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13,streamed)
 
 sim-prefill:                      # ... prompt prefill, 3 positions per weight pass
 	$(PY) hw/sim/vectors/gen_ring_test.py 6 13 3
-	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DXPW=7,prefill)
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13,prefill)
 
 sim-spec:                         # speculative verification, drafts 2 right + 1 wrong
 	$(PY) hw/sim/vectors/gen_spec_test.py 10
-	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DXPW=7 -DRAWB=2,spec)
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DRAWB=2,spec)
 
 sim-spec-split:                   # ... with the int8/int4 split classifier
 	$(PY) hw/sim/vectors/gen_spec_test.py 10 --split 16
-	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DXPW=7 -DRAWB=2,spec_split)
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DRAWB=2,spec_split)
+
+sim-hostkv:                       # long-context mode: host-held KV, a program per run, reads checked
+	$(PY) hw/sim/vectors/gen_hostkv_test.py 10
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=400000 -DRING_LG=13 -DRAWB=2,hostkv)
 
 # ---- generated sources, bitstream, board
 isa:                              # regenerate hw/rtl/include/isa_fields.svh from tllm/isa.py
@@ -114,9 +118,10 @@ isa:                              # regenerate hw/rtl/include/isa_fields.svh fro
 
 # 67.5 MHz (PLL preset 67): bit-exact on the board, +25% for resident models over
 # 54 MHz; 72 MHz fails (docs/bringup.md). bitstream54 is the conservative fallback.
-# SEED=3: the default placement seed finds no legal placement for this netlist.
+# SEED=2: the default seed finds no legal placement for this netlist, and seed 3's
+# placement fails make board-soak (a timing path nextpnr does not report).
 bitstream:
-	SEED=3 FREQ=68 bash hw/build.sh tllm_top tllm67 -set PLL_MHZ 67 -set RD_LAT 3 -set CAP_NEG 0 -set BAUD 12904800 -set TX_GAP 1250
+	SEED=2 FREQ=68 bash hw/build.sh tllm_top tllm67 -set PLL_MHZ 67 -set RD_LAT 3 -set CAP_NEG 0 -set BAUD 12904800 -set TX_GAP 1250
 
 bitstream54:
 	FREQ=54 bash hw/build.sh tllm_top tllm54 -set PLL_MHZ 54 -set RD_LAT 3 -set CAP_NEG 1 -set BAUD 12904800
@@ -132,4 +137,11 @@ board-test:                       # every check compares the board with the bit-
 	$(PY) scripts/board/spec_smoke.py half
 	$(PY) scripts/board/spec_smoke.py oracle
 	$(PY) scripts/board/ring_readback.py
+	$(PY) scripts/board/hostkv_smoke.py both
 	$(PY) scripts/board/unit_ops.py
+
+# qualify a new bitstream: 10 long-context runs (~1 s each on the board) catch
+# rare faults from timing paths nextpnr does not report; a bitstream that fails
+# any of them is not used (docs/bringup.md)
+board-soak:
+	$(PY) scripts/board/hostkv_smoke.py both --repeat 5

@@ -28,6 +28,9 @@
 //     continue at the newest token (S_NEXT). In speculative mode (host 'V 1')
 //     each such run first waits for the host's drafts: S_WAITD for generation
 //     runs, S_WAITK (at SETK) for the run that ends the prompt.
+//     With 'V 3' (long-context mode) every prefill run waits at SETK too and
+//     ends with a 0xFFFE marker, so the host can load the next run's program
+//     and read the finished positions' K/V while the chip waits.
 //   * after NGEN tokens: send 0xFFFF (S_STOPW, S_STOP).
 // ============================================================================
 module ctrl #(
@@ -79,6 +82,8 @@ module ctrl #(
     input  wire [31:0] m_samp_key,
     // speculative verification: drafts from the host
     input  wire        spec_en,
+    input  wire        spec_all,        // wait for 'D' before every run, prefill runs too
+
     input  wire        dr_we,
     input  wire [2:0]  dr_waddr,
     input  wire [15:0] dr_wdata,
@@ -289,7 +294,7 @@ module ctrl #(
                             // drafts (after the prompt's last tokens), so wait for them
                             // first; SETK then executes again (pc unchanged).
                             kmax <= setk_kmax;
-                            if (spec_en && pos < plen && left_in_prompt <= {12'd0, setk_kmax} && !pf_got)
+                            if (spec_en && pos < plen && (spec_all || left_in_prompt <= {12'd0, setk_kmax}) && !pf_got)
                                 st <= S_WAITK;
                             else begin
                                 batch <= setk_batch; K <= setk_batch - 4'd1;
@@ -430,6 +435,8 @@ module ctrl #(
                 S_ENDTOK:  st <= S_ENDTOK2;
                 S_ENDTOK2: begin
                     tok <= pr_rdata; pos <= pos + batch; pc <= 0; st <= S_FETCH; bv <= 8'd0;
+                    pf_got <= 1'b0;                     // the next prompt run may wait for 'D' again
+                    if (spec_all) begin tok_valid <= 1'b1; tok_out <= 16'hFFFE; end
                     // next run's batch (programs without SETK keep 1)
                     batch <= ((kmax < (plen - pos - batch)) ? kmax : (plen - pos - batch));
                     K <= ((kmax < (plen - pos - batch)) ? kmax : (plen - pos - batch)) - 16'd1;

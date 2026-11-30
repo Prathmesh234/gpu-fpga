@@ -40,8 +40,11 @@ module host_if (
     output reg  [9:0]  pr_waddr,
     output reg  [15:0] pr_wdata,
 
-    // speculative verification
+    // speculative verification ('V' bit 0); bit 1: also before every prefill
+    // run (long-context mode: the host loads each run's program and reads back
+    // its K/V in between)
     output reg         spec_en,
+    output reg         spec_all,
     output reg         dr_we,
     output reg  [2:0]  dr_waddr,
     output reg  [15:0] dr_wdata,
@@ -131,7 +134,7 @@ module host_if (
         if (rst) begin
             hs <= H_CMD; rep_n <= 0; msg_hi_pend <= 1'b0; cr_pend <= 1'b0; sd_valid <= 1'b0; stats_pend <= 1'b0;
             w_left <= 0; w_issued <= 1'b0; ring_written <= 0; ring_base <= 21'd0; ring_lg <= 5'd8;
-            w_reserved <= 11'd0; spec_en <= 1'b0;
+            w_reserved <= 11'd0; spec_en <= 1'b0; spec_all <= 1'b0;
         end else begin
             // ---------------- messages in ----------------
             if (tok_valid) begin
@@ -227,7 +230,8 @@ module host_if (
                                 hs <= H_CMD;
                             end
                             "V": begin                                     // speculative mode on/off
-                                spec_en <= rxd[0]; rep <= {56'd0, 8'h76}; rep_n <= 5'd1; hs <= H_CMD;
+                                spec_en <= rxd[0]; spec_all <= rxd[0] & rxd[1];
+                                rep <= {56'd0, 8'h76}; rep_n <= 5'd1; hs <= H_CMD;
                             end
                             "D": begin                                     // n drafts follow (2 bytes each)
                                 dr_nd <= rxd[3:0]; left <= {20'd0, rxd[3:0]}; dr_waddr <= 3'd7;

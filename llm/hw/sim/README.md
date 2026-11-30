@@ -25,6 +25,7 @@ make sim-spec       # any single test
 | `sim-prefill` | `tb/tb_ring.sv` | `gen_ring_test.py ... 3` | the same with 3 positions per weight pass |
 | `sim-spec` | `tb/tb_ring.sv` | `vectors/gen_spec_test.py` | speculative verification: drafts 2 right + 1 wrong, incl. the prompt-finishing run |
 | `sim-spec-split` | `tb/tb_ring.sv` | `gen_spec_test.py --split 16` | the same with the int8/int4 split classifier |
+| `sim-hostkv` | `tb/tb_ring.sv` | `vectors/gen_hostkv_test.py` | long-context mode: `V 3`, a program per run (`I`), 18 K/V readbacks (`R`) checked byte for byte, past K/V streamed per head, drafts 2 right + 1 wrong |
 
 Layout:
 
