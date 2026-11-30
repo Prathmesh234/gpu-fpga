@@ -47,9 +47,10 @@ apply to `K` as to `T`.
 
 ## Budget and risks
 
-- Area: `SD = 1` adds 404 LUT + 47 ALU + 319 flip-flops in synthesis, putting
-  the chip near the ~87% placement wall (docs/ablations/area.md); whether it
-  places is checked with a build.
+- Area: `SD = 1` adds 404 LUT + 47 ALU + 319 flip-flops in synthesis. It did
+  not place on the batch-widened chip (88.0%, over the ~87.5% wall); with the
+  scalar registers in LUT RAM (docs/ablations/area.md) it places at 82.3%
+  of the LUT positions, timing met (`make bitstream-sd`, build/tllm54sd.fs).
 - Pins: CLK 83, CMD 82, DAT0 84, DAT3 81 are verified; DAT1 85 and DAT2 80
   are from Sipeed's pinout (inputs only - a wrong pin fails the CRC, and 1-bit
   mode still works).

@@ -79,15 +79,20 @@ Facts about the Tang Nano 20K and the open-source flow that cost time to find.
   this part are optimistic, and of the placements tried above 54 MHz, 6 of 10
   failed somewhere. Every bitstream is qualified on the board, and the build
   targets name the placement seed that passed.
-- **Current clocks.** `make bitstream`: 54 MHz, where every netlist so far had
-  a qualifying placement; the 3B is link-bound and loses nothing there. `make
-  bitstream-fast FAST_SEED=n [FAST_MHZ=72|67]`: a faster chip for the resident
-  models, used only after `make qualify`. For the batch-widened netlist no
-  72 MHz placement has qualified: seeds 1, 3, 4 and 5 fail on the board
-  (seed 5 passes everything but the long-context runs, the most sensitive
-  test), seed 2 does not place - 11 of 15 placements tried above 54 MHz have
-  failed. The board tests now stop on a watchdog, so a chip that stops
-  answering fails `make qualify` instead of hanging it.
+- **Current clocks.** `make bitstream`: 54 MHz (seed 1), where every netlist
+  so far had a qualifying placement; the 3B is link-bound and loses nothing
+  there. `make bitstream-fast`: 72 MHz, seed 2 - the placement of the current
+  netlist that passed `make qualify` (and stories15M 100/100 at 32.3 tok/s).
+  Another clock or seed is used only after qualifying it.
+- **Placements above 54 MHz, by netlist.** Batch-widened (84.9% of the LUT
+  positions): no 72 MHz placement qualified - seeds 1, 3, 4 and 5 failed on
+  the board (seed 5 only in the long-context runs, the most sensitive test),
+  seed 2 did not place. With the scalar registers in LUT RAM (79.4%,
+  docs/ablations/area.md): seed 2 qualified, seed 1 failed one of the
+  long-context runs (a wrong K at position 39). Over all netlists 12 of 17
+  placements tried above 54 MHz have failed. The board tests stop on a
+  watchdog, so a chip that stops answering fails `make qualify` instead of
+  hanging it.
 - Placement, not timing, is the binding limit: nextpnr finds no legal
   placement above ~87-88% of the LUT positions (LUT4 + ALU). A different
   placement seed (`SEED=2`) sometimes helps near the wall

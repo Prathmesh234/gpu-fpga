@@ -25,7 +25,7 @@ SIM       := build/sim
 
 # The streamed-model tests share build/ring_t/, so tests never run in parallel.
 .NOTPARALLEL:
-.PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system bitstream-fast flash-fast \
+.PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system bitstream-fast flash-fast bitstream-sd flash-sd \
         sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd sim-sd sim-card \
         sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv \
         isa dsp-check bitstream flash board-test board-soak qualify
@@ -140,18 +140,18 @@ dsp-check:
 # make qualify. Streamed models (the 3B) are link-bound and lose nothing here.
 # SEED=1 is the placement of this netlist that passed make qualify.
 bitstream:
-	SEED=1 FREQ=54 bash hw/build.sh tllm_top tllm54 -set PLL_MHZ 54 -set RD_LAT 3 -set CAP_NEG 1 -set BAUD 12904800
+	SEED=1 FREQ=54 bash hw/build.sh tllm_top tllm54 -set PLL_MHZ 54 -set RD_LAT 3 -set CAP_NEG 1 -set BAUD 12904800 -set TX_GAP 800
 
 # The fast chip for resident models: 72 MHz (+33%; the SDRAM's limit) or 67.5
 # (+25%). Above 54 MHz most placements fail on the board although nextpnr
-# passes them (docs/bringup.md), so a fast build names its clock and a seed,
-# and is used only after make qualify. No placement of this netlist has
-# qualified yet at 72 MHz (seeds 1, 3, 4, 5 fail on the board, 2 does not
-# place).
+# passes them (docs/bringup.md), so a fast build is used only after make
+# qualify. SEED=2 at 72 MHz is the placement of this netlist that passed it
+# (seed 1 failed one long-context run); another clock or seed must be
+# qualified first.
 FAST_MHZ ?= 72
-FAST_SEED ?=
+FAST_SEED ?= 2
 FAST_PLL := $(if $(filter 67,$(FAST_MHZ)),67,$(FAST_MHZ))
-FAST_GAP := $(if $(filter 67,$(FAST_MHZ)),1250,1350)
+FAST_GAP := $(if $(filter 67,$(FAST_MHZ)),1000,1067)
 bitstream-fast:
 	@test -n "$(FAST_SEED)" || { echo "make bitstream-fast FAST_SEED=n [FAST_MHZ=72|67]: name a placement seed, then make qualify it"; exit 2; }
 	SEED=$(FAST_SEED) FREQ=$$(( $(FAST_MHZ) + 1 )) bash hw/build.sh tllm_top tllm_fast -set PLL_MHZ $(FAST_PLL) -set RD_LAT 3 -set CAP_NEG 0 -set BAUD 12904800 -set TX_GAP $(FAST_GAP)
@@ -161,6 +161,14 @@ flash:
 
 flash-fast:
 	. $(OSS) && openFPGALoader -b tangnano20k build/tllm_fast.fs
+
+# The 54 MHz chip with the microSD card reader (docs/microsd.md): places at
+# 82.3% of the LUT positions with SEED=1. Not qualified yet: that needs a card.
+bitstream-sd:
+	SEED=1 FREQ=54 bash hw/build.sh tllm_top tllm54sd -set PLL_MHZ 54 -set RD_LAT 3 -set CAP_NEG 1 -set BAUD 12904800 -set TX_GAP 800 -set SD 1
+
+flash-sd:
+	. $(OSS) && openFPGALoader -b tangnano20k build/tllm54sd.fs
 
 board-test:                       # every check compares the board with the bit-exact reference
 	$(PY) scripts/run_resident.py $(STORIES) $(TOKENIZER) "Once upon a time" 40 --check --vpu-ref
