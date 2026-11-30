@@ -28,7 +28,7 @@ SIM       := build/sim
 .PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system bitstream54 flash54 \
         sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd \
         sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-hostkv \
-        isa bitstream flash board-test board-soak
+        isa dsp-check bitstream flash board-test board-soak qualify
 
 help:
 	@grep -E '^#   make' Makefile | sed 's/^#   //'
@@ -117,12 +117,20 @@ sim-hostkv:                       # long-context mode: host-held KV, a program p
 isa:                              # regenerate hw/rtl/include/isa_fields.svh from tllm/isa.py
 	$(PY) -m tllm.isa
 
+# Every multiplier must sit between registers: nextpnr does not time DSP paths
+# (docs/bringup.md). Synthesis only, a few minutes.
+DSP_SRCS := $(shell grep -v '^ *//' hw/rtl/chip.f)
+dsp-check:
+	@mkdir -p build
+	. $(OSS) && yosys -q -p "read_verilog -defer -sv -DSYNTH -I hw/rtl/include $(DSP_SRCS); hierarchy -top tllm_top; synth_gowin -top tllm_top -run begin:map_ram; memory_libmap -lib +/gowin/lutrams.txt -lib hw/syn/brams_nodp.txt; techmap -map +/gowin/lutrams_map.v -map +/gowin/brams_map.v; synth_gowin -top tllm_top -run map_ffram: -json build/dsp_check.json"
+	$(PY) hw/syn/dsp_paths.py build/dsp_check.json --check
+
 # 67.5 MHz (PLL preset 67): bit-exact on the board, +25% for resident models over
 # 54 MHz; 72 MHz fails (docs/bringup.md). bitstream54 is the conservative fallback.
-# SEED=2: the default seed finds no legal placement for this netlist, and seed 3's
-# placement fails make board-soak (a timing path nextpnr does not report).
+# SEED=3: the placement of this netlist that passed make qualify (seeds 1 and 4
+# fail on the board, seed 2 does not place; docs/bringup.md).
 bitstream:
-	SEED=2 FREQ=68 bash hw/build.sh tllm_top tllm67 -set PLL_MHZ 67 -set RD_LAT 3 -set CAP_NEG 0 -set BAUD 12904800 -set TX_GAP 1250
+	SEED=3 FREQ=68 bash hw/build.sh tllm_top tllm67 -set PLL_MHZ 67 -set RD_LAT 3 -set CAP_NEG 0 -set BAUD 12904800 -set TX_GAP 1250
 
 # 54 MHz: the most timing margin. Streamed models are link-bound and lose nothing
 # here, so long 3B runs use it (make flash54). SEED=1 is the placement that
@@ -146,6 +154,12 @@ board-test:                       # every check compares the board with the bit-
 	$(PY) scripts/board/ring_readback.py
 	$(PY) scripts/board/hostkv_smoke.py both
 	$(PY) scripts/board/unit_ops.py
+
+# make qualify FS=build/x.fs: flash a bitstream, then the board suite and the soak
+qualify:
+	@test -n "$(FS)" || { echo "usage: make qualify FS=build/<bitstream>.fs"; exit 2; }
+	. $(OSS) && openFPGALoader -b tangnano20k $(FS)
+	$(MAKE) board-test board-soak
 
 # qualify a new bitstream: 10 long-context runs (~1 s each on the board) catch
 # rare faults from timing paths nextpnr does not report; a bitstream that fails

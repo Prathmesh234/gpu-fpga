@@ -93,6 +93,12 @@ module mxu #(
     reg [20:0] rq_addr;                  // next burst address
     reg [20:0] rq_rowbase;
     reg [23:0] rq_seg_left;              // words left in the current segment
+    // contiguous reads: rows * rowlen in its own two cycles, register -> multiplier
+    // -> register (nextpnr does not time multiplier paths)
+    reg [1:0]  rq_mul;                   // 1: product being computed, 2: being loaded
+    reg [15:0] rq_mrows;
+    reg [10:0] rq_mlen;
+    reg [23:0] rq_prod;
     reg [15:0] rq_rows_left;             // segments (rows) left after this one (strided)
     reg        rq_strided;
     reg        rq_ring;
@@ -105,7 +111,7 @@ module mxu #(
     always @(posedge clk) begin
         ring_adv <= 1'b0;
         if (rst) begin
-            rq_active <= 1'b0; sd_valid <= 1'b0;
+            rq_active <= 1'b0; sd_valid <= 1'b0; rq_mul <= 2'd0;
         end else begin
             if (sd_valid && sd_ready) sd_valid <= 1'b0;
             if (start) begin
@@ -119,9 +125,17 @@ module mxu #(
                     rq_seg_left  <= {13'd0, rwords} + hdr;
                     rq_rows_left <= rows - 1'b1;
                 end else begin
-                    rq_seg_left  <= rows * ({1'b0, rwords} + hdr);
+                    rq_mrows     <= rows;
+                    rq_mlen      <= {1'b0, rwords} + hdr;
+                    rq_mul       <= 2'd1;
                     rq_rows_left <= 16'd0;
                 end
+            end else if (rq_mul == 2'd1) begin
+                rq_prod <= rq_mrows * rq_mlen;
+                rq_mul  <= 2'd2;
+            end else if (rq_mul == 2'd2) begin
+                rq_seg_left <= rq_prod;
+                rq_mul      <= 2'd0;
             end else if (rq_active && !sd_valid && !ring_adv) begin
                 if (rq_seg_left != 0) begin
                     if (ring_ok) begin

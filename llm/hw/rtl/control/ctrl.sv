@@ -123,6 +123,7 @@ module ctrl #(
 
     // POS/TOK products, registered in S_PREP (one cycle before S_ISSUE)
     reg [20:0] p_mul, t_mul;
+    reg [15:0] p_stride;        // the instruction's POS stride, selected a state before p_mul
     // head loop
     reg        in_loop, in_loopl;
     reg [IMEM_AW-1:0] lp_start, lp_end, ll_start, ll_end;
@@ -132,14 +133,18 @@ module ctrl #(
     reg [2:0]  kvshift;
     reg [12:0] h_scr, h_xb;     // registered H*stride products
     reg [20:0] h_sd;            // (H >> kvshift)*hs_sd + L*ls_sd
-    wire [15:0] hkv = H >> kvshift;
+    // Operands of the address multipliers are registers: nextpnr does not time
+    // paths through multipliers (DSP blocks), so none may have logic in front of
+    // or behind it that could make it miss the clock (docs/bringup.md).
+    reg  [15:0] hkv;            // the KV head H >> kvshift
     reg [20:0] hk_prod, l_prod;
     // prefill position loop
     reg [3:0]  kmax, batch, K;   // KMAX <= 8 (per-position state is 8 deep)
     reg [IMEM_AW-1:0] lk_start, lk_end;
     reg        lk_rw;
     reg [20:0] ks_sd, k_sd;     // K*ks_sd: the position's slot
-    wire [15:0] pe = pos + K;   // effective position
+    reg  [15:0] pe;             // effective position POS + K (POS and K are stable for the
+                                // fetch cycles between a change and the first use)
     // drafts and per-position predictions (KMAX <= 8), in LUT RAM: one write
     // and one (asynchronous) read port each; only one entry is read per state
     reg [15:0] draft [0:7];
@@ -165,6 +170,8 @@ module ctrl #(
     end
     assign d_pos = pe;
     always @(posedge clk) begin
+        pe      <= pos + K;
+        hkv     <= H >> kvshift;
         h_scr   <= H[12:0] * hs_scr;
         h_xb    <= H[12:0] * hs_xb;
         hk_prod <= hkv[12:0] * hs_sd;
@@ -267,9 +274,13 @@ module ctrl #(
 
                 S_FETCH:  begin im_raddr <= pc; st <= S_FETCH2; end
                 S_FETCH2: st <= S_ADDR;                 // IMEM data valid next cycle
-                S_ADDR:   begin ins <= im_rdata; st <= S_PREP; end
+                S_ADDR:   begin
+                    ins <= im_rdata;
+                    p_stride <= (im_rdata[`C_OP] == OP_MXU) ? im_rdata[`M_PSTRIDE] : im_rdata[`D_PSTRIDE];
+                    st <= S_PREP;
+                end
                 S_PREP: begin
-                    p_mul <= pe * ((op == OP_MXU) ? ins[`M_PSTRIDE] : ins[`D_PSTRIDE]);
+                    p_mul <= pe * p_stride;
                     t_mul <= (ins[`D_T_IS_H] ? H : tok) * ins[`D_TSTRIDE];
                     rdA <= sreg[sidx_a];
                     rdB <= sreg[sidx_b];

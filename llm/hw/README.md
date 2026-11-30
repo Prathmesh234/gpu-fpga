@@ -14,7 +14,8 @@ hw/
   bringup/        standalone designs that measured the board (README inside)
   constraints/    board.cst (clock, UART, LEDs), sd.cst (microSD slot)
   syn/            brams_nodp.txt (BRAM library without the unplaceable DP block),
-                  syn_vpu_top.sv (VPU-only area/Fmax wrapper)
+                  syn_vpu_top.sv (VPU-only area/Fmax wrapper), dsp_paths.py
+                  (logic around each multiplier, which nextpnr does not time)
   sim/            testbenches, models, vector generators (README inside)
   build.sh        yosys -> nextpnr-himbaechel -> gowin_pack
 ```
@@ -55,6 +56,7 @@ placed whole chip is the authoritative number, docs/ablations/area.md).
 make bitstream            # = FREQ=68 bash hw/build.sh tllm_top tllm67 -set PLL_MHZ 67 -set RD_LAT 3 -set CAP_NEG 0 \
                           #       -set BAUD 12904800 -set TX_GAP 1250
 make bitstream54          # the 54 MHz fallback
+make dsp-check            # synthesis + hw/syn/dsp_paths.py: no logic in series with a multiplier
 make flash                # openFPGALoader -b tangnano20k build/tllm67.fs (SRAM, until power-off)
 ```
 

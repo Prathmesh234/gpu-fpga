@@ -58,6 +58,28 @@ Facts about the Tang Nano 20K and the open-source flow that cost time to find.
   time multiplier (DSP) paths, the likely culprit here as at 72 MHz. Every
   bitstream is now qualified with `make board-soak` (10 long-context runs, every
   K/V word compared): seed 2 0/10 failed, seed 3 6/10.
+- **Multipliers between registers.** The chip's 31 multipliers were
+  instantiated without their internal registers, so each sat inside a
+  register-to-register path that nextpnr never timed. `hw/syn/dsp_paths.py`
+  (`make dsp-check`) walks the synthesized netlist and found four with logic
+  in series: the controller's POS-stride product behind a 16-bit adder
+  (`pe = POS + K`) and a 4-level opcode/stride select - it sets the address of
+  every POS-relative access, K rows and V scales included -, its KV-head
+  product behind a shifter, and the MXU's `rows * (rwords + hdr)` word count
+  behind an 11-bit adder with three LUT levels after it. Each operand is now a
+  register (no extra cycles in the controller; two per MXU instruction), and
+  the check enforces at most one LUT level and four carry cells on either side
+  of every multiplier. On the board (`make qualify`: the board suite, then the
+  soak) the fixed netlist's placements gave: 54 MHz seed 1 clean; 67.5 MHz
+  seed 3 clean, seed 1 wrong results everywhere by 1-2 units in the last place
+  of fp32 values (a rounding carry arriving late), seed 4 SDRAM reads failing
+  their checksums; **72 MHz seed 1 clean** - including five unit-test seeds and
+  the 30,000-result scalar soak that the old 72 MHz chip failed, and
+  stories15M 100/100 bit-exact at 32.3 tok/s. So the untimed multipliers were
+  part of the 72 MHz problem, but timed paths fail too: nextpnr's delays for
+  this part are optimistic, and of the placements tried above 54 MHz, 6 of 10
+  failed somewhere. Every bitstream is qualified on the board, and the build
+  targets name the placement seed that passed.
 - Placement, not timing, is the binding limit: nextpnr finds no legal
   placement above ~87-88% of the LUT positions (LUT4 + ALU). A different
   placement seed (`SEED=2`) sometimes helps near the wall
