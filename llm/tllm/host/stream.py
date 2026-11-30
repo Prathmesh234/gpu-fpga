@@ -19,6 +19,7 @@ Command line: scripts/run_streamed.py.
 import struct
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -224,14 +225,14 @@ def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=81
         first = seq[pos:plen] if pos < plen else [seq[pos]]
         return False, first, min(kmax - len(first), S - pos - len(first))
 
-    early = None        # the next run's drafts, computed while the K/V is read back
+    pool = ThreadPoolExecutor(max_workers=1)
+    early = None        # ((tokens so far, k), Future): the next run's drafts, made during the readback
     while len(seq) - plen < ngen and not b.done:
         t0 = time.time()
         # ---- this run's batch, by the chip's rules
         prefill, first, k = batch_at(pos)
-        if early is not None and early["at"] == (len(seq), k):
-            early["thread"].join()
-            drafts = early["drafts"]
+        if early is not None and early[0] == (len(seq), k):
+            drafts = list(early[1].result())[:k]             # re-raises if the draft model failed
         else:
             drafts = list(propose(seq, k))[:k] if (propose and k > 0) else []
         early = None
@@ -267,13 +268,7 @@ def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=81
             # another thread while the finished positions' K/V are read back
             _, _, k_next = batch_at(new_pos)
             if propose and k_next > 0:
-                early = {"at": (len(seq), k_next), "drafts": []}
-                snapshot = list(seq)
-
-                def work(e=early, s=snapshot, k=k_next):
-                    e["drafts"] = list(propose(s, k))[:k]
-                early["thread"] = threading.Thread(target=work, daemon=True)
-                early["thread"].start()
+                early = ((len(seq), k_next), pool.submit(propose, list(seq), k_next))
             for q in range(pos, new_pos):
                 kv.put(q, b.read(kv.slot_addr(q - pos), prog.kv_store_words))
         if on_run:
@@ -281,4 +276,5 @@ def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=81
                         ring_words=sent - sent0, stream_s=t1 - t0, readback_s=time.time() - t1,
                         positions_read=new_pos - pos))
         pos = new_pos
+    pool.shutdown(wait=False)
     return seq[plen:plen + ngen]
