@@ -46,6 +46,18 @@ Facts about the Tang Nano 20K and the open-source flow that cost time to find.
   passed unit_ops and `scripts/board/ring_readback.py` but failed every
   streamed test, while both placements of the current netlist (seeds 2 and 3)
   pass all of them. A bitstream counts as good only after `make board-test`.
+- **...and `make board-test` is not proof either.** With long-context mode
+  (`V 3`) added, seed 3's 67.5 MHz placement passed the whole board suite,
+  the 30,000-result scalar soak, the readback stress and normal-mode runs, yet
+  ~25% of long-context runs went wrong: always layer 1's K/V of the *last*
+  position of a run's batch, slightly off (an fp32 scale 0.3% away), different
+  each time, layer 0 always exact. The RTL is not at fault: the simulator
+  agrees with the protocol bit for bit, full-chip RTL simulation with
+  board-like byte timing passes, and seed 2's placement of the *same netlist*
+  passed 54 of 54 such runs. nextpnr reported 113 MHz for seed 3 - it does not
+  time multiplier (DSP) paths, the likely culprit here as at 72 MHz. Every
+  bitstream is now qualified with `make board-soak` (10 long-context runs, every
+  K/V word compared): seed 2 0/10 failed, seed 3 6/10.
 - Placement, not timing, is the binding limit: nextpnr finds no legal
   placement above ~87-88% of the LUT positions (LUT4 + ALU). A different
   placement seed (`SEED=2`) sometimes helps near the wall

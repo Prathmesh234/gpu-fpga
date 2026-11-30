@@ -6,9 +6,10 @@ Suggested reading order for a reviewer:
 2. [isa.md](isa.md) - the instruction set (fields generated from `tllm/isa.py`)
 3. [streaming.md](streaming.md) - how a model too big for the board runs: weights from host RAM every pass
 4. [speculative.md](speculative.md) - several positions per pass: prefill, speculative decoding, draft models
-5. [performance.md](performance.md) - where the time goes, which levers are left
-6. [verification.md](verification.md) - the bit-exact contract, the test ladder, the bugs it caught
-7. [results.md](results.md) - what the board produced, with the commands
+5. [long_context.md](long_context.md) - the KV cache in the host's RAM: the 3B past 32 positions
+6. [performance.md](performance.md) - where the time goes, which levers are left
+7. [verification.md](verification.md) - the bit-exact contract, the test ladder, the bugs it caught
+8. [results.md](results.md) - what the board produced, with the commands
 
 Reference:
 

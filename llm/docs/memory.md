@@ -85,6 +85,16 @@ the classifier pruned to the 4096 most frequent ids
 The KV cache is what limits the 3B's context to 32 positions: each position
 costs 26 x 2 x 3200 bytes (+ scales) = 174 KB.
 
+**BitNet b1.58 3B, long-context mode** (`--hostkv --seq 1024`, the KV cache in
+the host's RAM, docs/long_context.md):
+
+| words | contents |
+|-------|----------|
+| 0 .. 204,816 | constants, RoPE tables for 1024 positions |
+| 204,816 .. 258,064 | the working block: one (layer, head)'s K rows, V transposed and V scales for up to 1024 positions, refilled per head every run |
+| 258,064 .. 784,640 | 8 position slots of 64,734 words: the 21,470 above + the position's K and V rows for all 832 (layer, head) pairs, read back by the host |
+| 784,640 .. 1,833,216 | weight ring, 1,048,576 words (4 MB) |
+
 ### KV cache format
 
 Per (layer, KV head): K rows `[fp32 scale][head_dim int8]` written by DMA

@@ -43,11 +43,11 @@ including while the chip runs (weights and drafts arrive during generation).
 | `E` | | reply `e` (alive check) |
 | `W` | addr[3] n[3] data[4n] | write n words to SDRAM (model upload) |
 | `C` | addr[3] n[3] | reply sum32[4] xor32[4] of the region (upload checksum) |
-| `R` | addr[3] n[3] | reply the n words (debug) |
+| `R` | addr[3] n[3] | reply the n words (tests; long-context mode's K/V readback) |
 | `I` | n[2] instructions[16n] | load IMEM[0..n) (written in 32-bit lanes) |
 | `Q` | base[3] lg[1] | the weight ring is 2^lg words at base (256-aligned); reply `q` |
 | `T` | mode[1] n[3] payload | append n words to the ring: mode 0 = 4n raw bytes; mode 1 = 16n/5 base-3 bytes (5 trits per byte), unpacked to ternary words |
-| `V` | on[1] | speculative mode on/off; reply `v` |
+| `V` | mode[1] | bit 0: speculative mode on/off; bit 1 (with bit 0, `V 3`): also wait for `D` before every prefill run and end it with 0xFFFE (long-context mode); reply `v` |
 | `D` | n[1] tokens[2n] | drafts (n <= 7) for the next token-emitting run |
 | `G` | plen[2] ngen[2] tokens[2 plen] | start: the prompt, then generate ngen tokens |
 | `S` | | reply 16 bytes of cycle counters: total, (0), MXU, (0) |
@@ -60,11 +60,12 @@ including while the chip runs (weights and drafts arrive during generation).
 |-------|---------|
 | 0x0000 .. 0x7FFF | a generated token id |
 | 0x8000 \| k | ring credit: the chip has consumed k * 4096 ring words (k mod 2^14) |
-| 0xFFFE | end of one run's tokens (speculative mode) |
+| 0xFFFE | end of one run's tokens (speculative mode; with `V 3` also the end of every prefill run) |
 | 0xFFFF | end of generation |
 
 Command replies (`e`, `q`, `v`, checksums, stats, `R` data) are raw bytes;
-the host only issues those while nothing is running.
+the host only issues those while nothing is running or the chip waits between
+runs (after 0xFFFE, for `D`), when no messages are in flight.
 
 ## Flow control and run protocol
 
@@ -87,6 +88,13 @@ until 0xFFFF.
 
 A reader thread collects tokens, credits and run markers while the main
 thread streams.
+
+**Long context** (`--hostkv`, docs/long_context.md): `V 3`, and between any
+two runs: wait for 0xFFFE, read the K/V of the positions the run finished
+from their slots with `R` (the reader thread hands the raw reply over), load
+the next run's program with `I`, then `D` (empty for a prefill run) and the
+run's stream, which carries each (layer, head)'s past K/V block before that
+head's QKV rows (`tllm.host.stream.run_hostkv`).
 
 ## microSD slot
 

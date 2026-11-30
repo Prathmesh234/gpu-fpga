@@ -70,7 +70,9 @@ draft model: docs/ablations/draft_models.md.
 `V 1` enables speculative mode. For every token-emitting run the host sends
 `D n tokens...` (n may be 0) before that run's weights; after the run the
 chip sends the emitted tokens and 0xFFFE. The host waits for 0xFFFE before
-choosing the next drafts (docs/host_link.md).
+choosing the next drafts (docs/host_link.md). `V 3` makes prefill runs wait
+and end with 0xFFFE too; long-context mode uses it to swap programs and read
+K/V between runs (docs/long_context.md).
 
 ## Results
 
