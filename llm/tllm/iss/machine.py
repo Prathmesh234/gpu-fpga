@@ -175,13 +175,18 @@ class Machine:
             raise ValueError(f"DMA mode {mode}")
 
     # ------------------------------------------------------------------ run
-    def run(self, prompt, ngen, max_steps=10**8, trace=None, drafts=None):
+    def run(self, prompt, ngen, max_steps=10**8, trace=None, drafts=None, host=None):
         """Generate ngen tokens after `prompt`. A run of the program covers
         BATCH positions: prefill batches inside the prompt; in generation the
         current token plus up to KMAX-1 drafts from drafts(seq) (speculative
         verification, see isa.py). With drafts, the run that ends the prompt
-        also carries up to KMAX - (prompt tokens left) drafts after them."""
+        also carries up to KMAX - (prompt tokens left) drafts after them.
+
+        host (long-context mode, tllm.host.kvstore.SimHost): supplies each
+        run's program (host.program(pos)) and stream (host.feed) and is told
+        after each run which positions became final (host.after_run)."""
         prog = [isa.decode(w) for w in self.imem]
+        feed = host.feed if host is not None else self.feed
         plen = len(prompt)
         pos, emitted = 0, 0
         seq = list(prompt)                   # accepted tokens
@@ -190,6 +195,9 @@ class Machine:
         kmax = 1
         self.runs = 0
         while True:
+            if host is not None:               # this run's own program (loaded while the chip waits)
+                self.imem = host.program(pos)
+                prog = [isa.decode(w) for w in self.imem]
             run_drafts = []        # asked at most once per run, when a token-emitting run is planned
 
             def get_drafts():
@@ -210,8 +218,8 @@ class Machine:
             self.best = [None] * max(batch, 1)
 
             def refeed():
-                if self.feed is not None:
-                    parts = [np.asarray(a, dtype=np.uint32) for a in self.feed(pos, run_toks, plen)]
+                if feed is not None:
+                    parts = [np.asarray(a, dtype=np.uint32) for a in feed(pos, run_toks, plen)]
                     self.ring = np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint32)
                     self.ring_rd = 0
             refeed()
@@ -320,9 +328,11 @@ class Machine:
                     raise RuntimeError("step limit")
             # END
             self.runs += 1
-            if self.feed is not None and self.ring_rd != len(self.ring):
+            if feed is not None and self.ring_rd != len(self.ring):
                 raise RuntimeError(f"stream not fully consumed: {self.ring_rd} of {len(self.ring)}")
             if pos + batch < plen:
+                if host is not None:
+                    host.after_run(self, pos, pos + batch)
                 pos += batch                 # still inside the prompt
                 continue
             preds = [b[1] if b is not None else 0 for b in self.best]
@@ -334,6 +344,8 @@ class Machine:
             while acc < len(dr) and aoff + acc + 1 < batch and preds[aoff + acc] == dr[acc]:
                 acc += 1
             new = dr[:acc] + [preds[aoff + acc]]
+            if host is not None:             # final: the prompt's rest, the current token, accepted drafts
+                host.after_run(self, pos, cur + acc + 1)
             pos = cur + acc + 1
             for t in new:
                 out.append(t)

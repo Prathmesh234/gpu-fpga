@@ -53,7 +53,9 @@ def t2_matrix(q):
 
 class BitnetProgram:
     def __init__(self, model, max_seq=64, chunk=512, cls_fmt=isa.FMT_I4, kmax=1, o_chunk=None, lm_chunk=None,
-                 cls_quant="absmax", cls_split=0):
+                 cls_quant="absmax", cls_split=0, host_kv=False):
+        """host_kv: long-context mode (docs/long_context.md) - the KV cache lives
+        in the host's RAM; max_seq is then only the RoPE table's length."""
         cfg = model.cfg
         assert 1 <= kmax <= 8, "the chip keeps per-position state for at most 8 positions"
         self.model, self.cfg = model, cfg
@@ -95,14 +97,30 @@ class BitnetProgram:
         rope[:, hd + 1::2] = s_
         self.rope_base = put(rope.reshape(-1).view(np.uint32))
         k_row = hd // 4 + 1
-        self.k_off, self.vt_off, self.vs_off = 0, S * k_row, S * k_row + hd * (S // 4)
-        self.blk = self.vs_off + S
-        self.kv_base = sd.take(nl * nh * self.blk)
+        self.k_row = k_row
+        self.host_kv = host_kv
+        if host_kv:
+            # no KV cache on the board: one working block, refilled for each
+            # (layer, head) from the stream (sized here for the longest run)
+            assert kmax > 1, "host-held KV needs the batched program (kmax > 1)"
+            self.kv_base = None
+            self.wb_base = sd.take(self.wb_layout(S)[3])
+        else:
+            self.k_off, self.vt_off, self.vs_off = 0, S * k_row, S * k_row + hd * (S // 4)
+            self.blk = self.vs_off + S
+            self.kv_base = sd.take(nl * nh * self.blk)
         self.spill = sd.take(I)
         # prefill: one SDRAM slot per batch position (X, h, attention out, h2,
         # FFN spill, per-chunk stats); kmax = 1 uses the single-position program
         nchunk = I // chunk
         self.slot = 4 * D + I + 2 * nchunk
+        if host_kv:
+            # + the position's K and V rows for every (layer, head), which the
+            # host reads back after the run: [K row][V row] per (L, H), each
+            # [fp32 scale][hd int8] like a cached K row
+            self.SKV = self.slot
+            self.kv_store_words = nl * nh * 2 * k_row
+            self.slot += self.kv_store_words
         self.slots = sd.take(self.slot * kmax) if kmax > 1 else 0
         sd.take(0, align=256)
         self.ring_base = sd.top
@@ -166,9 +184,29 @@ class BitnetProgram:
         self.set_cls_rows(qcls, scls, q8, s8)
         self.embed = model.embed.astype(np.float32)
         if kmax > 1:
-            self._program_prefill()
+            self.prog = self._program_prefill(0)
         else:
             self._program()
+
+    # ------------------------------------------------------------------ host-held KV
+    def wb_n(self, pos):
+        """Positions the working block holds in a run starting at pos."""
+        return min(pos + self.kmax, self.S)
+
+    def wb_layout(self, n):
+        """Working block for n positions (host-KV mode): n K rows of k_row words,
+        V transposed (hd rows, Rv words apart, byte j = position j), n V scales.
+        Returns (Rv, vt_off, vs_off, words)."""
+        Rv = (n + 3) // 4
+        vt = n * self.k_row
+        vs = vt + self.hd * Rv
+        return Rv, vt, vs, vs + n
+
+    def program_for(self, pos):
+        """The program for a run whose batch starts at pos: in host-KV mode the
+        working block's layout (and the copy of the past into it) depends on
+        the run, so the host loads a new program before each run."""
+        return self._program_prefill(pos) if self.host_kv else self.prog
 
     # ------------------------------------------------------------------ stream
     def set_cls_rows(self, q, s, q8=None, s8=None):
@@ -185,27 +223,52 @@ class BitnetProgram:
         self.cls_words = np.concatenate(words) if len(words) > 1 else words[0]
         self.cls_nw = self.cls_nws[0]
 
-    def segments(self, pos, toks, plen):
-        """The host weight stream for one run (a batch of positions pos..), in
-        program order, as (uint32 words, kind), kind 't2' (ternary, sent
-        base-3) or 'raw'. toks: the batch's tokens (or a single token)."""
+    def stream_body(self):
+        """The part of every run's stream between the embedding rows and the
+        classifier, in program order: (uint32 words, kind) with kind 't2'
+        (ternary, sent base-3) or 'raw'; in host-KV mode also ((L, H), 'kv')
+        where (layer L, head H)'s past K/V block goes (runs with pos > 0)."""
         C, D = self.C, self.D
         nw = C * (D // 16)
-        toks = [toks] if np.isscalar(toks) else list(toks)
-        out = [(self.embed[t].view(np.uint32), "raw") for t in toks]
-        for e in self.layers:
-            out += [(e["const"], "raw"), (e["input"], "raw"), (e["qkv"], "t2"), (e["inner"], "raw"),
-                    (e["o"], "t2"), (e["post"], "raw")]
+        out = []
+        for li, e in enumerate(self.layers):
+            out += [(e["const"], "raw"), (e["input"], "raw")]
+            if self.host_kv:
+                qn = len(e["qkv"]) // self.nh
+                for h in range(self.nh):
+                    out += [((li, h), "kv"), (e["qkv"][h * qn:(h + 1) * qn], "t2")]
+            else:
+                out.append((e["qkv"], "t2"))
+            out += [(e["inner"], "raw"), (e["o"], "t2"), (e["post"], "raw")]
             for c in range(self.nch):
                 b = c * (2 * nw + C)
                 out += [(e["ffn"][b:b + 2 * nw], "t2"), (e["ffn"][b + 2 * nw:b + 2 * nw + C], "raw")]
             out += [(e["down"], "t2")]
-        if pos + len(toks) >= plen:
-            out += [(self.final_norm, "raw"), (self.cls_words, "raw")]
         return out
 
-    def words(self, pos, toks, plen):
-        return [w for w, _ in self.segments(pos, toks, plen)]
+    def stream_tail(self):
+        """Final norm and classifier: streamed when the batch reaches the end of the prompt."""
+        return [(self.final_norm, "raw"), (self.cls_words, "raw")]
+
+    def segments(self, pos, toks, plen, kv=None):
+        """The host weight stream for one run (a batch of positions pos..), in
+        program order, as (uint32 words, kind), kind 't2' (ternary, sent
+        base-3) or 'raw'. toks: the batch's tokens (or a single token).
+        Host-KV mode: kv (tllm.host.kvstore.KVStore) supplies each (layer,
+        head)'s past K/V block, streamed just before that head's QKV rows."""
+        toks = [toks] if np.isscalar(toks) else list(toks)
+        out = [(self.embed[t].view(np.uint32), "raw") for t in toks]
+        for w, kind in self.stream_body():
+            if kind != "kv":
+                out.append((w, kind))
+            elif pos > 0:
+                out.append((kv.block(*w, pos), "raw"))
+        if pos + len(toks) >= plen:
+            out += self.stream_tail()
+        return out
+
+    def words(self, pos, toks, plen, kv=None):
+        return [w for w, _ in self.segments(pos, toks, plen, kv)]
 
     def words_per_token(self, sampled=True):
         n = self.D
@@ -392,13 +455,18 @@ class BitnetProgram:
         self.prog = P
 
 
-    def _program_prefill(self):
+    def _program_prefill(self, run_pos=0):
         """Prefill program: each run covers a batch of up to `kmax` positions.
         Every streamed weight chunk is applied to each position of the batch by
         rewinding the ring (LOOPK rw=1); per-position state lives in an SDRAM
         slot (X, normalised input h, attention output o, post-norm h2, FFN
         spill and per-chunk stats). The stream is the single-position stream
-        with one embedding row per batch position."""
+        with one embedding row per batch position.
+
+        Host-KV mode: the program of a run whose batch starts at run_pos. Each
+        head first copies its past K/V (positions < run_pos, streamed by the
+        host) into the working block; every batch position's K and V go into
+        the working block and into the position's slot (for the host)."""
         D, I, nl, nh, hd, S, C, nch = self.D, self.I, self.nl, self.nh, self.hd, self.S, self.C, self.nch
         NC = max(c for c in range(16, 513, 16) if D % c == 0)
         self.NC = NC
@@ -414,16 +482,36 @@ class BitnetProgram:
         QH, KH, VH, T1, T2 = (sp.take(hd) for _ in range(5))
         RC = sp.take(2 * hd)
         RS = RC + hd
-        ATT, VSB = sp.take(S), sp.take(S)
+        hk = self.host_kv
+        if hk and 2 * S <= D:
+            ATT, VSB = X, X + S        # X is dead during the head loop (reloaded from the slot after it)
+        else:
+            ATT, VSB = sp.take(S), sp.take(S)
         WN = sp.take(NC)
         CONST, ONE = sp.take(8), sp.take(1)
         AMARR, SSARR = sp.take(nch), sp.take(nch)
+        if hk:
+            # staging for copying the past K/V from the stream into the working
+            # block: free SCRATCH if there is enough, else X (dead there too)
+            free = 8192 - sp.top
+            STGN = min(free, 4096) if free >= 1024 else D
+            STG = sp.take(STGN) if free >= 1024 else X
         xa = Alloc(8192, align=16)
         X0 = xa.take(D)
         XQ, XK, XV, XP = xa.take(hd), xa.take(hd), xa.take(hd), xa.take(S)
         self.scratch_top, self.xbuf_top = sp.top, xa.top
         k_row = hd // 4 + 1
-        blk = self.blk
+        if hk:
+            # this run's working block: positions 0 .. wb_n(run_pos)-1
+            WB = self.wb_base
+            VSTR, vt, vs, blk = self.wb_layout(self.wb_n(run_pos))
+            KB, VTB, VSA, KV1 = WB, WB + vt, WB + vs, 0
+        else:
+            # the KV cache: one block per (layer, head), selected with base_kv
+            blk = self.blk
+            VSTR = S // 4
+            KB, VTB, VSA, KV1 = (self.kv_base + self.k_off, self.kv_base + self.vt_off,
+                                 self.kv_base + self.vs_off, 1)
 
         P = []
         E = lambda op, **kw: P.append(isa.encode(op, **kw))  # noqa: E731
@@ -502,11 +590,20 @@ class BitnetProgram:
                 rmsnorm(X, OUT)
                 slot_store(SH, OUT, D)
             loop(isa.OP_LOOPK, 0, innorm, rw=1)
-            seth(hs_scr=hd, hs_sd=blk, ls_sd=nh * blk)
+            if hk:      # base_kv addresses the (L, H) entry of a slot's KV store
+                seth(hs_scr=hd, hs_sd=2 * k_row, ls_sd=nh * 2 * k_row)
+            else:       # base_kv addresses the (L, H) block of the KV cache
+                seth(hs_scr=hd, hs_sd=blk, ls_sd=nh * blk)
 
             def head():
+                if hk and run_pos > 0:
+                    # this (layer, head)'s past K/V, streamed by the host -> the working block
+                    for off in range(0, blk, STGN):
+                        n = min(STGN, blk - off)
+                        ring_load(STG, n)
+                        E(isa.OP_DMA, mode=isa.DMA_STORE, base=WB + off, local=STG, n=n)
+
                 def pos_k():
-                    kvb = self.kv_base
                     slot_load(SH, OUT, D)
                     quant(OUT, D, X0)
                     scal("SADD", 4, 0, r=8)
@@ -519,20 +616,26 @@ class BitnetProgram:
                         vec("MUL", T2, RS, hd, b=vb, bswap=1)
                         vec("ADD", vb, T1, hd, b=T2)
                     quant(KH, hd, XK)
-                    E(isa.OP_DMA, mode=isa.DMA_XROW, base=kvb + self.k_off, pstride=k_row, base_kv=1, sreg=4,
+                    E(isa.OP_DMA, mode=isa.DMA_XROW, base=KB, pstride=k_row, base_kv=KV1, sreg=4,
                       local=XK, n=hd)
+                    if hk:   # ... and into the slot's KV store, which the host reads back
+                        E(isa.OP_DMA, mode=isa.DMA_XROW, base=sl + self.SKV, base_k=1, base_kv=1, sreg=4,
+                          local=XK, n=hd)
                     quant(VH, hd, XV)
-                    E(isa.OP_DMA, mode=isa.DMA_SCATTER, base=kvb + self.vt_off, base_kv=1, stride=S // 4,
+                    E(isa.OP_DMA, mode=isa.DMA_SCATTER, base=VTB, base_kv=KV1, stride=VSTR,
                       local=XV, n=hd)
-                    E(isa.OP_DMA, mode=isa.DMA_SREG, base=kvb + self.vs_off, pstride=1, base_kv=1, sreg=4)
+                    E(isa.OP_DMA, mode=isa.DMA_SREG, base=VSA, pstride=1, base_kv=KV1, sreg=4)
+                    if hk:
+                        E(isa.OP_DMA, mode=isa.DMA_XROW, base=sl + self.SKV + k_row, base_k=1, base_kv=1,
+                          sreg=4, local=XV, n=hd)
                     quant(QH, hd, XQ, qscale=14)
-                    E(isa.OP_MXU, base=kvb + self.k_off, base_kv=1, rows=1, rfp=1, rwords=hd // 4,
+                    E(isa.OP_MXU, base=KB, base_kv=KV1, rows=1, rfp=1, rwords=hd // 4,
                       fmt=isa.FMT_I8, hdr=1, scale=4, xbase=XQ // 16, out=ATT)
                     vec("MAX", 0, ATT, 1, nfp=1, r=5)
                     vec("EXPS", ATT, ATT, 1, nfp=1, s=5)
                     vec("SUM", 0, ATT, 1, nfp=1, r=6)
                     scal("SRECIP", 6, r=6)
-                    E(isa.OP_DMA, mode=isa.DMA_LOAD, base=kvb + self.vs_off, base_kv=1, local=VSB, n=1, nfp=1)
+                    E(isa.OP_DMA, mode=isa.DMA_LOAD, base=VSA, base_kv=KV1, local=VSB, n=1, nfp=1)
                     vec("MUL", ATT, ATT, 1, b=VSB, nfp=1)
                     vec("ABSMAX", 0, ATT, 1, nfp=1, r=2)
                     scal("SRECIP", 2, r=3)
@@ -540,7 +643,7 @@ class BitnetProgram:
                     scal("SMUL", 2, 13, r=4)
                     scal("SMUL", 4, 6, r=4)
                     vec("QUANT8", XP, ATT, 1, nfp=1, s=3)
-                    E(isa.OP_MXU, base=kvb + self.vt_off, base_kv=1, rows=hd, rwfp=1, rstride=S // 4,
+                    E(isa.OP_MXU, base=VTB, base_kv=KV1, rows=hd, rwfp=1, rstride=VSTR,
                       fmt=isa.FMT_I8, hdr=0, scale=4, xbase=XP // 16, out=OUT, head_h=1)
                     # this head's slice of the position's attention output -> its slot
                     E(isa.OP_DMA, mode=isa.DMA_STORE, base=sl + SO, base_k=1, t_is_h=1, tstride=hd,
@@ -656,7 +759,7 @@ class BitnetProgram:
                     loop(isa.OP_LOOPK, 0, lm_pos(rem, nw, fmt, r0 + nlc * LC, 0), rw=1, pred=1, skip=1)
         E(isa.OP_END)
         assert len(P) <= 1024, len(P)
-        self.prog = P
+        return P
 
 
 def machine(prog_obj, vpu):
