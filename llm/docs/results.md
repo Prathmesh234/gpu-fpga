@@ -17,6 +17,7 @@ streamed models, the weights and drafts.
 | tiny BitNet-shaped test model | — | streamed | bit-exact at kmax 1, 3, 4 with and without drafts | link-bound |
 | BitNet b1.58 large | 0.7 B | streamed from host RAM | bit-exact vs the reference | 125 s per weight pass |
 | **BitNet b1.58 3B** | **3.3 B** | streamed from host RAM | **20/20 and 25/25 tokens bit-exact** | **137 s/token** (factual prompt), 242 s/token (story) |
+| **BitNet b1.58 3B, long context** | **3.3 B** | streamed, KV cache in host RAM | **60/60 tokens bit-exact, to position 66** (the on-board cache stops at 32) | **123 s/token** |
 
 ## BitNet b1.58 3B (current configuration)
 
@@ -39,6 +40,19 @@ Both are exactly the reference's tokens (`scripts/reference/run_bitnet.py ...
 --lmchunk 512 --cls-quant gptq-mse --cls-split 4096 --vpu ref`, ~5 min on the
 host). Pass-by-pass: docs/ablations/tokens_per_pass.md.
 
+## BitNet b1.58 3B past 32 positions (long context)
+
+The same model and options with `--hostkv --seq 256` and 60 tokens: the KV
+cache lives in the Mac's RAM, read back after each pass and streamed with the
+weights (docs/long_context.md). 60/60 tokens equal the simulator's, 13 passes,
+7381 s = 123 s/token, on the 54 MHz chip:
+
+> The capital of France is Paris. It is the largest city in France and the
+> second largest city in Europe. It is the capital of the country and the
+> largest city in the European Union. It is the capital of the country and the
+> largest city in the European Union. It is the capital of the country and the
+> largest city
+
 ## History of the 3B
 
 | date (Nov 29, 2026) | change | 3B per token |
@@ -46,6 +60,7 @@ host). Pass-by-pass: docs/ablations/tokens_per_pass.md.
 | morning | first run: link 784 KB/s, int4 classifier, prefill kmax 8 | 890 s ("The capital of France is Paris. It", 3 tokens in 2668 s) |
 | | link at the bridge's real 12.9 Mbaud | 549 s per pass |
 | | + speculative verification with BitNet-xl drafts, drafts in the prompt-finishing run, GPTQ + split classifier | **137 s** |
+| evening | the KV cache in the host's RAM (docs/long_context.md): 60 tokens to position 66 instead of ~25 | **123 s** (more 8-token passes on the longer, repetitive text) |
 
 ## BitNet-large (0.7B)
 

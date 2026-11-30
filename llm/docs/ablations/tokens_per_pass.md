@@ -85,3 +85,29 @@ make board-test                                   # includes spec_smoke none/hal
 .venv/bin/python scripts/reference/run_bitnet.py 3B "The capital of France is" 20 --seq 32 --kmax 8 \
     --chunk 576 --ochunk 800 --lmchunk 512 --cls-quant gptq-mse --cls-split 4096 --vpu ref --no-float
 ```
+
+## BitNet 3B, 60 tokens with the KV cache on the host
+
+The run in docs/long_context.md, `--hostkv --seq 256`, otherwise as above;
+seconds = streaming + K/V readback:
+
+| pass | positions | drafts from xl | chip emitted | seconds |
+|------|-----------|----------------|--------------|---------|
+| 1 | 0-7 | " Paris," | " Paris." (2) | 550 + 22 |
+| 2 | 7-14 | " It is the largest city in France" | all 7 + " and" (8) | 549 + 26 |
+| 3 | 15-22 | " the capital of the French Republic." | " the second" (2) | 550 + 6 |
+| 4 | 17-24 | " largest city in the European Union." | " largest city in Europe" (4) | 551 + 13 |
+| 5 | 21-28 | ". It is also the capital of" | ". It is the" (4) | 551 + 13 |
+| 6 | 25-32 | " capital of the French Republic and the" | " capital of the country" (4) | 552 + 13 |
+| 7 | 29-36 | " and the largest city in the European" | all 7 + " Union" (8) | 552 + 26 |
+| 8 | 37-44 | ". It is also the seat of" | ". It is the" (4) | 553 + 13 |
+| 9 | 41-48 | " seat of the French government and the" | " capital" (1) | 554 + 3 |
+| 10 | 42-49 | " of the French Republic and the capital" | " of the country" (3) | 557 + 10 |
+| 11 | 45-52 | " and the largest city in the European" | all 7 + " Union" (8) | 554 + 26 |
+| 12 | 53-60 | ". It is the capital of the" | all 7 + " country" (8) | 556 + 26 |
+| 13 | 61-68 | " and the largest city in the European" | 8 (4 needed for 60) | 556 + 0 |
+
+4.6 tokens per pass over the run. Four of the 13 passes accepted all 7
+drafts and hit the kmax 8 cap - on text this repetitive a larger batch would
+pay off; the story prompt (2.3 per pass) never reached it.
+

@@ -72,6 +72,31 @@ Limits: ATT and its V-scale buffer live in X's SCRATCH space during the head
 loop (2 S <= hidden size), so S <= 1600 for the 3B; the prompt RAM holds 1024
 tokens; RoPE rows for S positions stay in SDRAM (200 words each).
 
+## Result: the 3B to position 66 on the board
+
+```sh
+.venv/bin/python scripts/run_streamed.py 3B "The capital of France is" 60 --kmax 8 --seq 256 \
+    --chunk 576 --ochunk 800 --draft xl --cls gptq-mse --cls-split 4096 --hostkv
+```
+
+> The capital of France is **Paris. It is the largest city in France and the
+> second largest city in Europe. It is the capital of the country and the
+> largest city in the European Union. It is the capital of the country and the
+> largest city in the European Union. It is the capital of the country and the
+> largest city**
+
+60 tokens, all equal to the simulator's (`scripts/reference/run_bitnet.py ...
+--lmchunk 512 --cls-quant gptq-mse --cls-split 4096 --vpu ref --hostkv`, whose
+first 20 tokens are also those of the on-board-cache run in docs/results.md),
+in 13 weight passes, 7381 s: **123 s per token**, on the 54 MHz chip. (The
+repetition is greedy decoding's own; the reference repeats identically.)
+
+What the host-held cache cost: 197 s of K/V readback (2.7%; 3.2 s per final
+position) and the past K/V in the stream, which grew each pass from 0 to
+12.2 MB at position 61 (~1% over the run). The draft model works during the
+readback, so its ~7 s per pass is hidden. Pass by pass:
+docs/ablations/tokens_per_pass.md.
+
 ## Verification
 
 | test | what |
@@ -80,7 +105,7 @@ tokens; RoPE rows for S positions stay in SDRAM (200 words each).
 | `make sim-hostkv` | full-chip RTL with the host's whole conversation (`V 3`, `I` per run, 18 readbacks checked byte for byte against the simulator) |
 | `scripts/board/hostkv_smoke.py both` | the same protocol on the board, to position 63: the tokens against plain decoding with the on-board cache, every K/V word read back against the simulator |
 | `make board-soak` | 10 such runs, to qualify a bitstream: they caught a 67.5 MHz placement (seed 3) that corrupted ~25% of runs while passing every other test (docs/bringup.md) |
-| `scripts/run_streamed.py ... --hostkv` vs `scripts/reference/run_bitnet.py ... --hostkv` | the 3B past 32 positions, on the board and in the simulator |
+| `scripts/run_streamed.py ... --hostkv` vs `scripts/reference/run_bitnet.py ... --hostkv` | the 3B past 32 positions: 60/60 tokens equal, to position 66 |
 
 ## Reproduce
 

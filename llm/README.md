@@ -8,7 +8,9 @@ bit-exact against its reference model:
 > The capital of France is **Paris. It is the largest city in France and the
 > second largest city in Europe. It is the**
 
-20 tokens in 5 weight passes on the board (docs/results.md). Smaller models
+20 tokens in 5 weight passes on the board (docs/results.md). With its KV
+cache in the Mac's RAM it continues past the 32 positions the board can hold:
+60 tokens, all bit-exact, at 123 s/token (docs/long_context.md). Smaller models
 run entirely on the chip: llama2.c stories260K at 542 tokens/s, stories15M at
 31 tokens/s (67.5 MHz).
 
@@ -80,6 +82,5 @@ make board-test                       # bit-exact checks on the board
 ## Status and open items
 
 Measured on the board: docs/results.md. Open: a faster weight store than USB
-(a microSD card in the board's empty slot would be ~15x the link), a 3B
-context longer than 32 tokens (the int8 KV cache fills the SDRAM), 72 MHz for
-the resident models (docs/performance.md).
+(a microSD card in the board's empty slot would be ~15x the link;
+docs/microsd.md), 72 MHz for the resident models (docs/performance.md).
