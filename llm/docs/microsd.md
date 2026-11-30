@@ -49,8 +49,8 @@ come over USB.
 - Area: ~517 LUT positions are free before the placement wall
   (docs/ablations/area.md); the data path plus the command shifter is
   estimated at 300-500. Tight - may need a cut elsewhere.
-- SD clock: high speed is 50 MHz at most; from the 54 / 67.5 MHz system clock
-  the simple choice is half of it (27 / 34 MHz: ~13-16 MB/s in 4-bit mode),
+- SD clock: high speed is 50 MHz at most; from the 54 / 72 MHz system clock
+  the simple choice is half of it (27 / 36 MHz: ~13-18 MB/s in 4-bit mode),
   50 MHz needs a second PLL output.
 - Verification: a behavioural SD card model in `hw/sim/models/` (block reads
   with CRC) for full-chip simulation, then the same board tests as today plus

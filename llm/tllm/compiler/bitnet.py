@@ -57,7 +57,7 @@ class BitnetProgram:
         """host_kv: long-context mode (docs/long_context.md) - the KV cache lives
         in the host's RAM; max_seq is then only the RoPE table's length."""
         cfg = model.cfg
-        assert 1 <= kmax <= 8, "the chip keeps per-position state for at most 8 positions"
+        assert 1 <= kmax <= 15, "the chip keeps per-position state for at most 15 positions (4-bit K)"
         self.model, self.cfg = model, cfg
         D, I, nl, nh, hd = cfg.hidden, cfg.intermediate, cfg.n_layers, cfg.n_heads, cfg.head_size
         V = cfg.vocab_size

@@ -30,7 +30,7 @@ generated; between runs it advances the position and picks the next token.
 | 0x07 | LOOP | repeat the next `len` instructions `count` times, H = 0..count-1 (heads, chunks) |
 | 0x08 | LOOPL | the same with the outer register L (layers); may contain a LOOP |
 | 0x09 | LOOPK | the position loop of a batch, K = 0..BATCH-1, rewinding the weight ring each iteration |
-| 0x0A | SETK | first instruction of a batched program: the largest batch it supports (KMAX <= 8) |
+| 0x0A | SETK | first instruction of a batched program: the largest batch it supports (KMAX <= 15) |
 
 State the controller keeps: scalar registers s0..s15 (fp32 or integer bit
 patterns; s0 reads 0), POS (position of the batch's first token), TOK (its
@@ -160,7 +160,7 @@ for a section that starts at a later row, docs/ablations/classifier.md).
 | SETH | `kvshift` | 71:69 | KV head = H >> kvshift (grouped-query attention) |
 | SETH | `ls_sd` | 68:48 | SDRAM stride per layer L |
 | SETH | `ks_sd` | 47:27 | SDRAM stride per position slot K |
-| SETK | `kmax` | 118:103 | the largest batch this program supports (1..8) |
+| SETK | `kmax` | 118:103 | the largest batch this program supports (1..15) |
 
 ## LOOP (0x07), LOOPL (0x08), LOOPK (0x09)
 

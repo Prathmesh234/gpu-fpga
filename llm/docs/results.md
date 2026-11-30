@@ -1,7 +1,8 @@
 # Results on the board
 
-All runs on the Tang Nano 20K, at 54 MHz unless noted (the chip now runs at
-67.5 MHz; streamed models are link-bound and run the same at either). The
+All runs on the Tang Nano 20K, at 54 MHz unless noted (resident models also
+on the 72 MHz chip; streamed models are link-bound and run the same at any
+clock). The
 FPGA computes the whole forward pass (embeddings, norms, RoPE, attention,
 softmax, FFN, classifier, greedy argmax); the host sends the prompt and, for
 streamed models, the weights and drafts.
@@ -12,8 +13,8 @@ streamed models, the weights and drafts.
 
 | model | params | where the weights live | result | speed |
 |-------|--------|------------------------|--------|-------|
-| stories260K | 0.26 M | SDRAM, int8 | 40/40 tokens bit-exact | **542 tok/s at 67.5 MHz** (406 at 54 MHz) |
-| stories15M | 15 M | SDRAM, int4, 128 context | 100/100 (54 MHz) and 40/40 (67.5 MHz) bit-exact | **30.7 tok/s at 67.5 MHz** (24.2 at 54 MHz) |
+| stories260K | 0.26 M | SDRAM, int8 | 40/40 tokens bit-exact | **541 tok/s** at 67.5 and 72 MHz (the USB token round trip limits it; 406 at 54 MHz) |
+| stories15M | 15 M | SDRAM, int4, 128 context | 100/100 at 54 and 72 MHz, 40/40 at 67.5 MHz, bit-exact | **32.3 tok/s at 72 MHz** (30.7 at 67.5, 24.2 at 54) |
 | tiny BitNet-shaped test model | — | streamed | bit-exact at kmax 1, 3, 4 with and without drafts | link-bound |
 | BitNet b1.58 large | 0.7 B | streamed from host RAM | bit-exact vs the reference | 125 s per weight pass |
 | **BitNet b1.58 3B** | **3.3 B** | streamed from host RAM | **20/20 and 25/25 tokens bit-exact** | **137 s/token** (factual prompt), 242 s/token (story) |
@@ -76,26 +77,28 @@ arithmetic picks " the" (docs/ablations/classifier.md).
 
 ## Regression results
 
-| test | tllm54h (54 MHz) | tllm67 (67.5 MHz, current) |
-|------|------------------|----------------------------|
-| stories260K, 40 tokens, `--check --vpu-ref` | 40/40 bit-exact, 406 tok/s | 40/40 bit-exact, 542 tok/s |
-| stories15M int4, `--check --vpu-ref` | 100/100, 24.2 tok/s | 40/40, 30.7 tok/s |
-| tiny streamed model, kmax 1 / kmax 3 | bit-exact | bit-exact |
-| speculative smoke: no / half-right / oracle drafts | bit-exact; 17 / 7 / 5 passes for 16 tokens | the same |
-| ring readback (raw and base-3) | - | 1000 + 1000 words exact |
-| unit ops (`scripts/board/unit_ops.py`) | 28/28 | 28/28 on 5 seeds; scalar stress 80/80 |
-| utilisation | 84.8% of LUT positions, 114 MHz post-route | 85.0%, 117 MHz post-route |
+| test | tllm54h (54 MHz) | tllm67 (67.5 MHz) | current: tllm54 (54 MHz, multiplier fix, 16-entry state) |
+|------|------------------|-------------------|-----------------------------------------------------------|
+| stories260K, 40 tokens, `--check --vpu-ref` | 40/40 bit-exact, 406 tok/s | 40/40 bit-exact, 542 tok/s | 40/40 bit-exact, 406 tok/s |
+| stories15M int4, `--check --vpu-ref` | 100/100, 24.2 tok/s | 40/40, 30.7 tok/s | (72 MHz chip: 100/100, 32.3 tok/s) |
+| tiny streamed model, kmax 1 / kmax 3 | bit-exact | bit-exact | bit-exact |
+| speculative smoke: no / half-right / oracle drafts | bit-exact; 17 / 7 / 5 passes for 16 tokens | the same | the same; batches of 12 with oracle drafts: **2 passes** |
+| ring readback (raw and base-3) | - | 1000 + 1000 words exact | exact |
+| long context (tiny model to position 63) | - | - | bit-exact; soak 10/10 |
+| unit ops (`scripts/board/unit_ops.py`) | 28/28 | 28/28 on 5 seeds; scalar stress 80/80 | 28/28 |
+| utilisation | 84.8% of LUT positions, 114 MHz post-route | 85.0%, 117 MHz post-route | 84.9%, 119 MHz post-route |
 
-## Clock: 54 -> 67.5 MHz
+## Clock: 54, 67.5 and 72 MHz
 
 The chip takes the same number of cycles per token at any clock, so resident
-models speed up by the clock ratio (1.25x); the host's steady-rate
-measurement shows 406 -> 542 tok/s for stories260K and 24.2 -> 30.7 tok/s for
-stories15M. Bring-up with `scripts/board/unit_ops.py`: at 67.5 MHz 112/112
-single-op tests (4 seeds) and 80/80 scalar-stress trials are bit-exact, and
-`make board-test` passes; at 72 MHz the VPU's scalar results fail
-intermittently (docs/bringup.md). Streamed models are link-bound and do not
-change.
+models speed up with it: stories15M 24.2 tok/s at 54 MHz, 30.7 at 67.5 and
+32.3 at 72 (the SDRAM's limit); stories260K stops at ~541 tok/s above 54 MHz,
+where the USB round trip per token dominates. Streamed models are link-bound
+and do not change. Above 54 MHz most placements fail on the board although
+nextpnr passes them - 7 of 11 tried - so a faster bitstream is used only after
+`make qualify` (the board suite, then 10 long-context soak runs). The 72 MHz
+result is from the placement of the multiplier-fixed netlist that passed it,
+with 5 unit-test seeds and a 30,000-result scalar soak on top (docs/bringup.md).
 
 ## Resident models
 

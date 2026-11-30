@@ -11,8 +11,8 @@ bit-exact against its reference model:
 20 tokens in 5 weight passes on the board (docs/results.md). With its KV
 cache in the Mac's RAM it continues past the 32 positions the board can hold:
 60 tokens, all bit-exact, at 123 s/token (docs/long_context.md). Smaller models
-run entirely on the chip: llama2.c stories260K at 542 tokens/s, stories15M at
-31 tokens/s (67.5 MHz).
+run entirely on the chip: llama2.c stories260K at 541 tokens/s, stories15M at
+32 tokens/s (on the 72 MHz chip).
 
 ## How it works
 
@@ -27,9 +27,9 @@ run entirely on the chip: llama2.c stories260K at 542 tokens/s, stories15M at
   SDRAM, with credit-based flow control (docs/streaming.md). The link was
   pushed to 1.29 MB/s by measuring what the USB bridge really sends
   (docs/ablations/link_rates.md).
-- **Each pass serves up to 8 positions.** A pass costs 549 s of link time
+- **Each pass serves up to 15 positions.** A pass costs 549 s of link time
   however much the chip computes with it, so the prompt is prefilled in one
-  pass, and in generation a small model on the Mac (BitNet-xl) drafts up to 7
+  pass, and in generation a small model on the Mac (BitNet-xl) drafts up to 14
   tokens that the chip verifies together, keeping the ones its own 3B agrees
   with - the output is exactly greedy decoding (docs/speculative.md).
 - **Everything is verified against a bit-exact simulator.** `tllm/iss/`

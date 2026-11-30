@@ -34,10 +34,10 @@ is the better trade: +0.45%, and it fits (docs/ablations/model_sizes.md).
 
 ## Results on the board
 
-| model | result | 54 MHz | 67.5 MHz (current) |
-|-------|--------|--------|--------------------|
-| stories260K | 40/40 tokens bit-exact vs the reference | 406 tok/s | 542 tok/s |
-| stories15M | 100/100 (54 MHz), 40/40 (67.5 MHz) tokens bit-exact | 24.2 tok/s | 30.7 tok/s |
+| model | result | 54 MHz | 67.5 MHz | 72 MHz |
+|-------|--------|--------|----------|--------|
+| stories260K | 40/40 tokens bit-exact vs the reference | 406 tok/s | 542 tok/s | 541 tok/s (the USB token round trip limits it) |
+| stories15M | 100/100 (54 and 72 MHz), 40/40 (67.5 MHz) tokens bit-exact | 24.2 tok/s | 30.7 tok/s | 32.3 tok/s |
 
 The cycles per token do not depend on the clock, so the speed scales with it
 (x1.25 measured for the x1.25 clock).

@@ -4,7 +4,9 @@ wrong one, so runs accept partially - including the run that ends the
 prompt, which carries drafts after the prompt's last token. Writes the host
 conversation for hw/sim/tb/tb_ring.sv: Q, V 1, G, then per token-emitting run
 (W n = wait until n tokens arrived) D drafts + T commands.
-  .venv/bin/python hw/sim/vectors/gen_spec_test.py [ngen]"""
+  .venv/bin/python hw/sim/vectors/gen_spec_test.py [ngen] [--split N] [--kmax K --right R]
+--kmax K --right R: batches of up to K positions, drafts = R right + 1 wrong
+(the wide-batch test: 16-entry per-position state, K up to 15)."""
 import os, struct, sys
 import numpy as np
 from tllm import paths
@@ -16,7 +18,9 @@ from tllm.iss.vpu import VpuRef
 
 ngen = int(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else 8
 SPLIT = int(sys.argv[sys.argv.index("--split") + 1]) if "--split" in sys.argv else 0   # int8 classifier rows
-S, kmax, ring_lg = 24, 4, 13
+opt = lambda k, d: int(sys.argv[sys.argv.index(k) + 1]) if k in sys.argv else d   # noqa: E731
+kmax, RIGHT = opt("--kmax", 4), opt("--right", 2)
+S, ring_lg = (24 if kmax <= 4 else 40), 13
 model = g.tiny_model()
 def build():
     prog = BitnetProgram(model, max_seq=S, chunk=64, kmax=kmax, o_chunk=32, lm_chunk=20, cls_split=SPLIT)
@@ -31,10 +35,10 @@ def build():
     prog.ring_size = 1 << ring_lg
     return prog
 prompt = [1, 7, 20, 5, 9]
-truth = prompt + machine(build(), VpuRef()).run(prompt, ngen + 4)
+truth = prompt + machine(build(), VpuRef()).run(prompt, ngen + kmax + 1)
 log = []
 def drafts(seq):
-    d = (truth[len(seq):len(seq) + 2] + [0])[:max(0, S - len(seq))]
+    d = (truth[len(seq):len(seq) + RIGHT] + [0])[:max(0, S - len(seq))]
     log.append((len(seq), d))
     return d
 prog = build()

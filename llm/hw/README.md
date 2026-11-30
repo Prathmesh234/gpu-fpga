@@ -45,19 +45,20 @@ placed whole chip is the authoritative number, docs/ablations/area.md).
 
 | parameter | chip value | meaning |
 |-----------|-----------|---------|
-| `PLL_MHZ` | 67 (= 67.5 MHz) | system clock (presets 54, 67 (67.5), 72, 81, 90, 96, 99, 108); 72 fails on the board |
+| `PLL_MHZ` | 54 (fast chip: 72) | system clock (presets 54, 67 (67.5), 72, 81, 90, 96, 99, 108); above 54 most placements fail on the board |
 | `BAUD` | 12_904_800 | the bridge's real "12M" line rate (docs/ablations/link_rates.md) |
-| `RD_LAT`, `CAP_NEG` | 3, 0 | SDRAM read capture: cycles and edge (rising at 67.5 MHz; falling at 54 MHz) |
-| `TX_GAP` | 1250 | clocks between transmitted bytes (the bridge's FPGA->host limit, ~54 KB/s) |
+| `RD_LAT`, `CAP_NEG` | 3, 1 (fast chip: 3, 0) | SDRAM read capture: cycles and edge (falling at 54 MHz; rising at 67.5 / 72 MHz) |
+| `TX_GAP` | 1000 (fast chip: 1350) | clocks between transmitted bytes (the bridge's FPGA->host limit, ~54 KB/s) |
 
 ## Build and load
 
 ```sh
-make bitstream            # = FREQ=68 bash hw/build.sh tllm_top tllm67 -set PLL_MHZ 67 -set RD_LAT 3 -set CAP_NEG 0 \
-                          #       -set BAUD 12904800 -set TX_GAP 1250
-make bitstream54          # the 54 MHz fallback
+make bitstream            # = SEED=1 FREQ=54 bash hw/build.sh tllm_top tllm54 -set PLL_MHZ 54 -set RD_LAT 3 \
+                          #       -set CAP_NEG 1 -set BAUD 12904800
+make bitstream-fast       # 72 MHz for resident models; FAST_SEED must be a placement that passed make qualify
 make dsp-check            # synthesis + hw/syn/dsp_paths.py: no logic in series with a multiplier
-make flash                # openFPGALoader -b tangnano20k build/tllm67.fs (SRAM, until power-off)
+make flash                # openFPGALoader -b tangnano20k build/tllm54.fs (SRAM, until power-off)
+make qualify FS=build/x.fs   # flash x, then make board-test and make board-soak
 ```
 
 `hw/build.sh` prints utilisation and both "Max frequency" lines (the second,

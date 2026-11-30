@@ -46,7 +46,7 @@ module host_if (
     output reg         spec_en,
     output reg         spec_all,
     output reg         dr_we,
-    output reg  [2:0]  dr_waddr,
+    output reg  [3:0]  dr_waddr,
     output reg  [15:0] dr_wdata,
     output reg         dr_valid,
     output reg  [3:0]  dr_nd,
@@ -234,7 +234,7 @@ module host_if (
                                 rep <= {56'd0, 8'h76}; rep_n <= 5'd1; hs <= H_CMD;
                             end
                             "D": begin                                     // n drafts follow (2 bytes each)
-                                dr_nd <= rxd[3:0]; left <= {20'd0, rxd[3:0]}; dr_waddr <= 3'd7;
+                                dr_nd <= rxd[3:0]; left <= {20'd0, rxd[3:0]}; dr_waddr <= 4'd15;
                                 if (rxd[3:0] == 0) begin dr_valid <= 1'b1; hs <= H_CMD; end
                                 else hs <= H_DRAFT;
                             end

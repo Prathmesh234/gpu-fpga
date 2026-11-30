@@ -30,7 +30,7 @@ perplexity (docs/models/).
 | board long context | the host-KV protocol on the board | `scripts/board/hostkv_smoke.py both` | the tiny model to position 63 with its K/V on the host: tokens and every K/V word read back vs the simulator |
 | board soak | a new bitstream's timing margin | `make board-soak` | 10 long-context runs; rare faults from paths nextpnr does not time show up here (one placement failed 6/10 after passing everything else) |
 | multiplier paths | logic in series with a DSP block, which nextpnr does not time | `make dsp-check` | every multiplier's operands and product are registers (at most 1 LUT level / 4 carry cells beside it) |
-| board | the bitstream on the FPGA | `make board-test` | stories260K 40/40 tokens with the bit-exact VPU model; tiny streamed model kmax 1 and 3; speculative none/half/oracle; ring readback; unit ops; real models via `scripts/reference/run_bitnet.py` |
+| board | the bitstream on the FPGA | `make board-test` | stories260K 40/40 tokens with the bit-exact VPU model; tiny streamed model kmax 1 and 3; speculative none/half/oracle, and oracle with 12-position batches; ring readback; long context; unit ops; real models via `scripts/reference/run_bitnet.py` |
 | lint | static checks | `make lint` | pyflakes over all Python; `iverilog -Wall` elaboration of the chip |
 
 `make test` runs everything that needs no board (about an hour; `make

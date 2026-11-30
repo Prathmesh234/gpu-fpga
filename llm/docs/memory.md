@@ -15,9 +15,9 @@ KV cache, the RoPE tables and the per-position slots of a batch.
   master a returning word belongs to.
 - The SDRAM clock is the inverted system clock. Read capture is a parameter:
   `RD_LAT` (cycles after the read command) and `CAP_NEG` (capture on the
-  falling edge). The chip runs at 67.5 MHz with RD_LAT 3 on the rising edge
-  (CAP_NEG 0; the falling edge also passes there); 54 MHz needs the falling
-  edge (CAP_NEG 1), 72 MHz the rising edge (docs/ablations/sdram_clock.md).
+  falling edge). The chip runs at 54 MHz with RD_LAT 3 on the falling edge
+  (CAP_NEG 1); 67.5 and 72 MHz capture on the rising edge (CAP_NEG 0)
+  (docs/ablations/sdram_clock.md).
 - Refresh every `REF_CYC` cycles, initialization after `INIT_CYC`.
 
 ## Arbiter (`hw/rtl/tllm_top.sv`)

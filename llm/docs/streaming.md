@@ -73,7 +73,7 @@ embedding rows.
 | large (0.7B) | 680 M | 136.7 MB | 24.7 MB int4 | 125 s (206 s at the old 0.784 MB/s) |
 | 3B | 3.2 G | 646.3 MB | 51.2 MB int4, 57.9 MB split | 549 s (890 s before) |
 
-A pass serves up to 8 positions (docs/speculative.md), so seconds per token =
+A pass serves up to 15 positions (docs/speculative.md), so seconds per token =
 seconds per pass / tokens per pass.
 
 ## Verified

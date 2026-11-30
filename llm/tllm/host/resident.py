@@ -99,8 +99,8 @@ class Board:
                     on_token(tok)
         raise TimeoutError(f"generation timed out after {len(out)} tokens")
 
-    def stats(self, mhz=67.5):
-        """The chip's cycle counters ('S') in ms at the chip's clock (67.5 MHz by default)."""
+    def stats(self, mhz=54):
+        """The chip's cycle counters ('S') in ms at the chip's clock (54 MHz by default)."""
         self.p.write(b"S")
         r = self.p.read_exact(16, 2.0)
         tot, vpu, mxu, dma = struct.unpack("<4I", r)

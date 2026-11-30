@@ -38,9 +38,8 @@ Facts about the Tang Nano 20K and the open-source flow that cost time to find.
 - **67.5 MHz works** (PLL preset 67): 112/112 unit tests over four seeds,
   80/80 scalar-stress trials, `make board-test`, stories260K and stories15M
   bit-exact. SDRAM capture on the rising edge (RD_LAT 3; the falling edge
-  also passes the memtest), TX_GAP 1250 (~54 KB/s). It is the chip's clock
-  now (`make bitstream`, placement seed 3); `make bitstream54` builds the
-  54 MHz fallback.
+  also passes the memtest), TX_GAP 1250 (~54 KB/s). It was the chip's clock
+  until the placement problems below.
 - A new netlist is a new placement, and nextpnr's timing report is not proof:
   a 67.5 MHz build with a rewritten ternary unpacker (100 MHz post-route)
   passed unit_ops and `scripts/board/ring_readback.py` but failed every
@@ -80,6 +79,12 @@ Facts about the Tang Nano 20K and the open-source flow that cost time to find.
   this part are optimistic, and of the placements tried above 54 MHz, 6 of 10
   failed somewhere. Every bitstream is qualified on the board, and the build
   targets name the placement seed that passed.
+- **Current clocks.** `make bitstream`: 54 MHz, where every netlist so far had
+  a qualifying placement (the batch-widened netlist: seed 1); the 3B is
+  link-bound and loses nothing there. `make bitstream-fast`: 72 MHz for the
+  resident models, with `FAST_SEED` set to a placement that passed `make
+  qualify` (the widened netlist's seed 1 failed it; 7 of 11 placements tried
+  above 54 MHz have failed).
 - Placement, not timing, is the binding limit: nextpnr finds no legal
   placement above ~87-88% of the LUT positions (LUT4 + ALU). A different
   placement seed (`SEED=2`) sometimes helps near the wall

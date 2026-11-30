@@ -3,7 +3,9 @@
 model, a spec-capable program (kmax 4, chunked lm_head), drafts from an
 oracle (the true continuation) or half-right, checked against plain decoding
 in the bit-exact reference. Prints how many weight passes were needed.
-  .venv/bin/python scripts/board/spec_smoke.py [oracle|half|none]"""
+  .venv/bin/python scripts/board/spec_smoke.py [oracle|half|none] [--kmax K]
+--kmax K: batches of up to K positions (default 4; up to 15: the chip's
+per-position state is 16 deep)."""
 import struct
 import sys
 import threading
@@ -20,8 +22,9 @@ from tllm.host.resident import Board as RBoard
 
 
 def main():
-    mode = sys.argv[1] if len(sys.argv) > 1 else "oracle"
-    S, kmax = 32, 4
+    mode = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else "oracle"
+    kmax = int(sys.argv[sys.argv.index("--kmax") + 1]) if "--kmax" in sys.argv else 4
+    S = 32 if kmax <= 4 else 48
     model = g.tiny_model()
 
     def build():

@@ -3,9 +3,9 @@
 #   make help          list the targets
 #   make test          everything that needs no board: Python tests + all RTL tests
 #   make test-quick    Python tests + the fast RTL unit tests (~2 min)
-#   make bitstream     the chip (67.5 MHz, 12.9 Mbaud link) -> build/tllm67.fs
-#   make flash         load build/tllm67.fs into the FPGA (SRAM, until power-off)
-#   make flash54       ... the 54 MHz chip, for long streamed (3B) runs
+#   make bitstream     the chip (54 MHz, 12.9 Mbaud link) -> build/tllm54.fs
+#   make flash         load build/tllm54.fs into the FPGA (SRAM, until power-off)
+#   make bitstream-fast, make flash-fast   the 72 MHz chip for resident models
 #   make board-test    bit-exact checks on the board (needs the chip flashed)
 #
 # Tools: python venv in .venv (see README.md), iverilog/vvp, and the OSS CAD
@@ -25,21 +25,21 @@ SIM       := build/sim
 
 # The streamed-model tests share build/ring_t/, so tests never run in parallel.
 .NOTPARALLEL:
-.PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system bitstream54 flash54 \
+.PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system bitstream-fast flash-fast \
         sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd \
-        sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-hostkv \
+        sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv \
         isa dsp-check bitstream flash board-test board-soak qualify
 
 help:
 	@grep -E '^#   make' Makefile | sed 's/^#   //'
 	@echo; echo "RTL tests: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd"
-	@echo "           sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-hostkv"
+	@echo "           sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv"
 
 test: test-python test-rtl
 test-quick: test-python rtl-units
 test-rtl: rtl-units rtl-system
 rtl-units: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-baudmeter sim-hostrd sim-fp32 sim-vpu
-rtl-system: sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-hostkv
+rtl-system: sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv
 
 test-python:
 	$(PY) -m pytest -q
@@ -109,6 +109,10 @@ sim-spec-split:                   # ... with the int8/int4 split classifier
 	$(PY) hw/sim/vectors/gen_spec_test.py 10 --split 16
 	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DRAWB=2,spec_split)
 
+sim-spec-wide:                    # batches of up to 12 positions, drafts 9 right + 1 wrong
+	$(PY) hw/sim/vectors/gen_spec_test.py 16 --kmax 12 --right 9
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DRAWB=2,spec_wide)
+
 sim-hostkv:                       # long-context mode: host-held KV, a program per run, reads checked
 	$(PY) hw/sim/vectors/gen_hostkv_test.py 10
 	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=400000 -DRING_LG=13 -DRAWB=2,hostkv)
@@ -125,24 +129,25 @@ dsp-check:
 	. $(OSS) && yosys -q -p "read_verilog -defer -sv -DSYNTH -I hw/rtl/include $(DSP_SRCS); hierarchy -top tllm_top; synth_gowin -top tllm_top -run begin:map_ram; memory_libmap -lib +/gowin/lutrams.txt -lib hw/syn/brams_nodp.txt; techmap -map +/gowin/lutrams_map.v -map +/gowin/brams_map.v; synth_gowin -top tllm_top -run map_ffram: -json build/dsp_check.json"
 	$(PY) hw/syn/dsp_paths.py build/dsp_check.json --check
 
-# 67.5 MHz (PLL preset 67): bit-exact on the board, +25% for resident models over
-# 54 MHz; 72 MHz fails (docs/bringup.md). bitstream54 is the conservative fallback.
-# SEED=3: the placement of this netlist that passed make qualify (seeds 1 and 4
-# fail on the board, seed 2 does not place; docs/bringup.md).
+# The chip: 54 MHz, where every netlist so far has had a placement that passes
+# make qualify. Streamed models (the 3B) are link-bound and lose nothing here.
+# SEED=1 is the placement of this netlist that passed make qualify.
 bitstream:
-	SEED=3 FREQ=68 bash hw/build.sh tllm_top tllm67 -set PLL_MHZ 67 -set RD_LAT 3 -set CAP_NEG 0 -set BAUD 12904800 -set TX_GAP 1250
-
-# 54 MHz: the most timing margin. Streamed models are link-bound and lose nothing
-# here, so long 3B runs use it (make flash54). SEED=1 is the placement that
-# passed make board-soak.
-bitstream54:
 	SEED=1 FREQ=54 bash hw/build.sh tllm_top tllm54 -set PLL_MHZ 54 -set RD_LAT 3 -set CAP_NEG 1 -set BAUD 12904800
 
-flash:
-	. $(OSS) && openFPGALoader -b tangnano20k build/tllm67.fs
+# The fast chip for resident models: 72 MHz (+33%; the SDRAM's limit). Above
+# 54 MHz most placements fail on the board although nextpnr passes them
+# (docs/bringup.md), so FAST_SEED must name one that passed make qualify for
+# this netlist.
+FAST_SEED ?= 2
+bitstream-fast:
+	SEED=$(FAST_SEED) FREQ=72 bash hw/build.sh tllm_top tllm72 -set PLL_MHZ 72 -set RD_LAT 3 -set CAP_NEG 0 -set BAUD 12904800 -set TX_GAP 1350
 
-flash54:
+flash:
 	. $(OSS) && openFPGALoader -b tangnano20k build/tllm54.fs
+
+flash-fast:
+	. $(OSS) && openFPGALoader -b tangnano20k build/tllm72.fs
 
 board-test:                       # every check compares the board with the bit-exact reference
 	$(PY) scripts/run_resident.py $(STORIES) $(TOKENIZER) "Once upon a time" 40 --check --vpu-ref
@@ -151,6 +156,7 @@ board-test:                       # every check compares the board with the bit-
 	$(PY) scripts/board/spec_smoke.py none
 	$(PY) scripts/board/spec_smoke.py half
 	$(PY) scripts/board/spec_smoke.py oracle
+	$(PY) scripts/board/spec_smoke.py oracle --kmax 12
 	$(PY) scripts/board/ring_readback.py
 	$(PY) scripts/board/hostkv_smoke.py both
 	$(PY) scripts/board/unit_ops.py

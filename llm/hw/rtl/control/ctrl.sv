@@ -85,7 +85,7 @@ module ctrl #(
     input  wire        spec_all,        // wait for 'D' before every run, prefill runs too
 
     input  wire        dr_we,
-    input  wire [2:0]  dr_waddr,
+    input  wire [3:0]  dr_waddr,
     input  wire [15:0] dr_wdata,
     input  wire        dr_valid,        // a full set of drafts has been written
     input  wire [3:0]  dr_nd,
@@ -139,27 +139,28 @@ module ctrl #(
     reg  [15:0] hkv;            // the KV head H >> kvshift
     reg [20:0] hk_prod, l_prod;
     // prefill position loop
-    reg [3:0]  kmax, batch, K;   // KMAX <= 8 (per-position state is 8 deep)
+    reg [3:0]  kmax, batch, K;   // KMAX <= 15 (per-position state is 16 deep)
     reg [IMEM_AW-1:0] lk_start, lk_end;
     reg        lk_rw;
     reg [20:0] ks_sd, k_sd;     // K*ks_sd: the position's slot
     reg  [15:0] pe;             // effective position POS + K (POS and K are stable for the
                                 // fetch cycles between a change and the first use)
-    // drafts and per-position predictions (KMAX <= 8), in LUT RAM: one write
-    // and one (asynchronous) read port each; only one entry is read per state
-    reg [15:0] draft [0:7];
+    // drafts and per-position predictions (KMAX <= 15), in LUT RAM (16-entry
+    // primitives): one write and one (asynchronous) read port each; only one
+    // entry is read per state
+    reg [15:0] draft [0:15];
     reg [3:0]  nd, nd_run;
     reg        draft_ok;
-    reg [47:0] best [0:7];      // {key[31:0], index[15:0]}
-    reg [7:0]  bv;
+    reg [47:0] best [0:15];     // {key[31:0], index[15:0]}
+    reg [15:0] bv;
     reg        b_we;
-    reg [2:0]  b_wa;
+    reg [3:0]  b_wa;
     reg [47:0] b_wd;
-    wire [2:0] b_ra;            // set below, after the state register
+    wire [3:0] b_ra;            // set below, after the state register
     wire [47:0] b_rd = best[b_ra];
     wire [31:0] bkey_r = b_rd[47:16];
     wire [15:0] bidx_r = b_rd[15:0];
-    wire [2:0] d_ra;
+    wire [3:0] d_ra;
     wire [15:0] draft_r = draft[d_ra];
     always @(posedge clk) if (b_we) best[b_wa] <= b_wd;
     reg [15:0] h_arg;           // H*hs_scr for argmax row offsets (16 bits)
@@ -181,7 +182,7 @@ module ctrl #(
         h_arg   <= H * {3'b000, hs_scr};
     end
     wire [15:0] left_in_prompt = plen - pos;
-    wire [3:0]  setk_kmax = (ins[`K_KMAX] == 0) ? 4'd1 : ins[`K_KMAX] ;  // truncated: KMAX <= 8
+    wire [3:0]  setk_kmax = (ins[`K_KMAX] == 0) ? 4'd1 : ins[`K_KMAX] ;  // truncated: KMAX <= 15 (compiler asserts)
     wire [4:0]  setk_pf   = {1'b0, left_in_prompt[3:0]} + {1'b0, nd_run};  // prompt end + drafts
     wire [3:0]  setk_batch = (pos >= plen) ? (4'd1 + nd_run) :
                              ({12'd0, setk_kmax} < left_in_prompt) ? setk_kmax :
@@ -206,8 +207,8 @@ module ctrl #(
     // within the batch (0 in generation; plen-1-pos in the run that ends the prompt)
     reg [3:0] aoff;
     reg       pf_got;       // drafts for the prompt-finishing run received
-    assign b_ra = (st == S_ACC) ? (aoff[2:0] + acc[2:0]) : K[2:0];
-    assign d_ra = (st == S_ACC) ? acc[2:0] : emi[2:0];
+    assign b_ra = (st == S_ACC) ? (aoff + acc) : K;
+    assign d_ra = (st == S_ACC) ? acc : emi;
 
     // advance the pc, honouring an active head loop
     // inner loop closes first; when it is done (or absent) the outer loop is checked
@@ -247,7 +248,7 @@ module ctrl #(
         ring_mark <= 1'b0; ring_rewind <= 1'b0; b_we <= 1'b0;
         if (dr_valid) begin draft_ok <= 1'b1; nd <= dr_nd; end
         if (rst) begin
-            draft_ok <= 1'b0; nd <= 4'd0; bv <= 8'd0; pf_got <= 1'b0; aoff <= 4'd0;
+            draft_ok <= 1'b0; nd <= 4'd0; bv <= 16'd0; pf_got <= 1'b0; aoff <= 4'd0;
             in_loopk <= 1'b0; K <= 0; kmax <= 16'd1; batch <= 16'd1; ks_sd <= 0;
             st <= S_IDLE; running <= 1'b0; unit <= 2'd0; in_loop <= 1'b0; H <= 0;
             in_loopl <= 1'b0; L <= 0; ls_sd <= 0;
@@ -266,7 +267,7 @@ module ctrl #(
                     cyc_total <= 0; cyc_vpu <= 0; cyc_mxu <= 0; cyc_dma <= 0;
                     in_loop <= 1'b0; H <= 0; in_loopl <= 1'b0; L <= 0;
                     in_loopk <= 1'b0; kmax <= 16'd1; batch <= 16'd1; K <= 16'd0;
-                    bv <= 8'd0; draft_ok <= 1'b0; nd_run <= 4'd0; pf_got <= 1'b0;
+                    bv <= 16'd0; draft_ok <= 1'b0; nd_run <= 4'd0; pf_got <= 1'b0;
                     pr_raddr <= 0; st <= S_TOK0;
                 end
                 S_TOK0:  st <= S_TOK0B;
@@ -384,10 +385,10 @@ module ctrl #(
                         if (unit == 2'd1 && ins[`V_R] != 0) sreg[ins[`V_R]] <= v_r;
                         if (unit == 2'd2 && ins[`M_ARGMAX]) begin
                             // per-position best, first maximum in row order wins
-                            if (!bv[K[2:0]] || m_samp_key > bkey_r) begin
-                                b_we <= 1'b1; b_wa <= K[2:0];
+                            if (!bv[K] || m_samp_key > bkey_r) begin
+                                b_we <= 1'b1; b_wa <= K;
                                 b_wd <= {m_samp_key, m_samp + (ins[`M_HEAD_H] ? h_arg : 16'd0)};
-                                bv[K[2:0]] <= 1'b1;
+                                bv[K] <= 1'b1;
                             end
                         end
                         unit <= 2'd0;
@@ -421,7 +422,7 @@ module ctrl #(
                     else emi <= emi + 4'd1;
                 end
                 S_NEXT: begin
-                    tok <= samp; bv <= 8'd0;
+                    tok <= samp; bv <= 16'd0;
                     // speculative mode: mark the end of this run's tokens so the host
                     // knows how many drafts were accepted before choosing new ones
                     if (spec_en) begin tok_valid <= 1'b1; tok_out <= 16'hFFFE; end
@@ -445,7 +446,7 @@ module ctrl #(
                 end
                 S_ENDTOK:  st <= S_ENDTOK2;
                 S_ENDTOK2: begin
-                    tok <= pr_rdata; pos <= pos + batch; pc <= 0; st <= S_FETCH; bv <= 8'd0;
+                    tok <= pr_rdata; pos <= pos + batch; pc <= 0; st <= S_FETCH; bv <= 16'd0;
                     pf_got <= 1'b0;                     // the next prompt run may wait for 'D' again
                     if (spec_all) begin tok_valid <= 1'b1; tok_out <= 16'hFFFE; end
                     // next run's batch (programs without SETK keep 1)

@@ -4,7 +4,7 @@ For a streamed model every run of the program costs one full pass of the
 weights over the link - 549 s for the 3B - no matter how much the chip
 computes with them. The chip is idle 95% of a pass (docs/performance.md), so
 the way to go faster is to make each pass serve more positions. TLLM does it
-in three ways, all with the same mechanism: a **batch** of up to 8 positions
+in three ways, all with the same mechanism: a **batch** of up to 15 positions
 per run.
 
 ## The mechanism: batches and LOOPK
@@ -28,7 +28,7 @@ six (1078 s).
 
 ## 2. Speculative verification
 
-In generation a run covers the current token plus up to 7 **drafts** - guesses
+In generation a run covers the current token plus up to KMAX-1 (at most 14) **drafts** - guesses
 of the following tokens. The chip computes its own argmax at every position of
 the batch, then at END:
 

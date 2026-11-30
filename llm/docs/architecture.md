@@ -3,7 +3,8 @@
 TLLM is a small LLM inference chip for the Tang Nano 20K (Gowin GW2AR-18C:
 20,736 LUT4, 15,552 flip-flops, 46 x 18 Kbit block RAMs, 48 18x18
 multipliers, 8 MB in-package SDRAM) with the host Mac as the memory for models
-that do not fit on the board. It runs at 67.5 MHz. This page describes the
+that do not fit on the board. It runs at 54 MHz, or at 72 MHz for the resident models
+when a placement qualifies (docs/bringup.md). This page describes the
 blocks and how a token is computed; the instruction set is docs/isa.md, the
 host protocol docs/host_link.md, the VPU's arithmetic docs/vpu.md.
 
@@ -67,7 +68,7 @@ help them.
 | SDRAM controller | `hw/rtl/memory/sdram_stream.sv` | full-page bursts of 1..256 words; 278 MB/s at 72 MHz |
 | host interface | `hw/rtl/io/host_if.sv` | parses host commands at any time (also during a run), writes SDRAM / IMEM / the prompt and draft memories, fills the weight ring, sends tokens and credits |
 | UART | `hw/rtl/io/uart_fast.sv` | receiver with a fractional bit period (4.2 clocks per bit at 12.9 Mbaud), transmitter + throttle |
-| clocking | `hw/rtl/board/pll.sv` | 27 MHz crystal -> 67.5 MHz (presets 54..108), power-on reset |
+| clocking | `hw/rtl/board/pll.sv` | 27 MHz crystal -> 54 MHz (72 MHz for the fast chip; presets 54..108), power-on reset |
 
 ## Memories
 
@@ -77,7 +78,7 @@ help them.
 | XBUF | 512 x 128-bit (8 KB) int8 activations, written in 32-bit lanes | block RAM | VPU QUANT8 (write), MXU and DMA (read) |
 | IMEM | 1024 x 128-bit instructions, written in 32-bit lanes | block RAM | host (write), controller |
 | prompt RAM | 1024 x 16-bit token ids | block RAM | host, controller |
-| per-position state | best (key, index) x 8, drafts x 8 | LUT RAM | controller (batches of up to 8 positions) |
+| per-position state | best (key, index) x 16, drafts x 16 | LUT RAM (16-entry primitives) | controller (batches of up to 15 positions; 4-bit K) |
 | SDRAM | 2M x 32-bit words | in-package | everything else: weights (resident) or the weight ring (streamed), KV cache, RoPE tables, per-position slots |
 
 SDRAM layouts per regime: docs/memory.md.
