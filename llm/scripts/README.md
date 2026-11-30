@@ -9,7 +9,7 @@ Everything that talks to the board needs the right bitstream loaded
 | script | does |
 |--------|------|
 | `run_resident.py <model.bin> <tok.bin> "<prompt>" [n]` | llama2.c model resident in SDRAM: compile, upload, generate; `--check --vpu-ref` compares with the simulator |
-| `run_streamed.py <large\|xl\|3B> "<prompt>" [n]` | BitNet streamed from host RAM; `--kmax`, `--spec`, `--draft xl`, `--cls`, `--cls-split`, `--dry` (see its docstring) |
+| `run_streamed.py <large\|xl\|3B> "<prompt>" [n]` | BitNet streamed from host RAM; `--kmax`, `--spec`, `--draft xl`, `--cls`, `--cls-split`, `--hostkv` (long context), `--dry` (see its docstring) |
 
 ## Reference runs (no board)
 
@@ -25,6 +25,7 @@ Everything that talks to the board needs the right bitstream loaded
 |--------|------|
 | `board/stream_smoke.py [kmax]` | the tiny streamed model on the board vs the simulator (kmax 1 or 3) |
 | `board/spec_smoke.py none\|half\|oracle` | speculative verification on the board with no / half-right / oracle drafts; prints the passes needed |
+| `board/hostkv_smoke.py [half\|none\|both] [--repeat N]` | long-context mode on the board: the tiny model to position 63 with its K/V on the host, tokens and every K/V word vs the simulator; `--repeat` makes it a soak test (`make board-soak`) |
 | `board/ring_readback.py [--groups N]` | raw and base-3 `T` payloads into the weight ring, read back with `R`: the host -> SDRAM write path without a model |
 | `board/unit_ops.py [--only PATTERN]` | 28 single-operation programs (VPU, MXU, DMA) on the board vs the simulator, bit for bit - to find which unit breaks, e.g. at a new clock frequency |
 

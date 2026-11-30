@@ -11,7 +11,9 @@ host never runs more than ring_size - margin words ahead.
   lookup_drafts        prompt-lookup drafts (an n-gram match in the text so far)
   DraftModel           a small host model proposing drafts (it only guesses;
                        the FPGA's model decides every emitted token)
-  Board                the USB side: upload, credits, tokens, run markers
+  Board                the USB side: upload, credits, tokens, run markers, reads
+  run_hostkv           long-context mode: the K/V of every position on the host
+                       (docs/long_context.md)
 Command line: scripts/run_streamed.py.
 """
 import struct
@@ -51,27 +53,31 @@ class Packed:
 
 class StreamPlan:
     """Pre-encodes the position-independent part of the stream (all layers +
-    lm_head) once; per position only the embedding row is new."""
+    lm_head) once; per run only the embedding rows (and, in host-KV mode, the
+    past K/V blocks) are new."""
     def __init__(self, prog):
         self.prog = prog
         t0 = time.time()
-        segs = prog.segments(0, [0], 1)                      # one position, with the lm_head tail
-        self.emb_kind = segs[0][1]
-        n_tail = 2                                           # final norm, lm_head
-        self.body = [Packed(w, k) for w, k in segs[1:-n_tail]]
-        self.tail = [Packed(w, k) for w, k in segs[-n_tail:]]
-        self.body_bytes = sum(s.nbytes for s in self.body)
+        # host-KV mode: an (L, H) placeholder where that head's past K/V block goes
+        self.body = [w if k == "kv" else Packed(w, k) for w, k in prog.stream_body()]
+        self.tail = [Packed(w, k) for w, k in prog.stream_tail()]
+        self.body_bytes = sum(s.nbytes for s in self.body if isinstance(s, Packed))
         self.tail_bytes = sum(s.nbytes for s in self.tail)
         print(f"stream encoded in {time.time() - t0:.0f}s: {self.body_bytes / 1e6:.1f} MB/token body + "
               f"{self.tail_bytes / 1e6:.1f} MB lm_head ({len(prog.prog)} instructions)")
 
-    def segments(self, pos, toks, plen):
+    def segments(self, pos, toks, plen, kv=None):
         """One run's stream: an embedding row per batch position, the layers,
-        and the lm_head when the batch reaches the end of the prompt."""
+        and the lm_head when the batch reaches the end of the prompt. kv
+        (tllm.host.kvstore.KVStore): host-KV mode's past K/V blocks."""
         toks = [toks] if np.isscalar(toks) else list(toks)
         for t in toks:
             yield Packed(self.prog.embed[t].view(np.uint32), "raw")
-        yield from self.body
+        for s in self.body:
+            if isinstance(s, Packed):
+                yield s
+            elif pos > 0:
+                yield Packed(kv.block(*s, pos), "raw")
         if pos + len(toks) >= plen:
             yield from self.tail
 
@@ -137,11 +143,41 @@ class Board:
         self.runs_done = 0        # 0xFFFE markers seen (speculative mode)
         self.done = False
         self.lock = threading.Condition()
+        self.raw = bytearray()    # an 'R' reply being collected by the reader thread
+        self.raw_want = 0
+
+    def load_program(self, prog):
+        """Write IMEM ('I'). Safe while the chip waits for 'D' between runs: it
+        fetches nothing there and starts the next run at instruction 0."""
+        from tllm import isa
+        self.p.write(b"I" + struct.pack("<H", len(prog)) + b"".join(isa.to_bytes(p) for p in prog))
+
+    def read(self, addr, n):
+        """n SDRAM words with 'R' (~54 KB/s), while the reader thread runs and the
+        chip sends no messages (idle, or waiting between runs): the reader hands
+        the raw reply bytes over instead of parsing them as messages."""
+        with self.lock:
+            self.raw, self.raw_want = bytearray(), 4 * n
+        self.p.write(b"R" + struct.pack("<I", addr)[:3] + struct.pack("<I", n)[:3])
+        deadline = time.time() + 5 + 4 * n / 40e3
+        with self.lock:
+            while len(self.raw) < self.raw_want:
+                if time.time() > deadline:
+                    raise RuntimeError(f"read {addr:#x}: {len(self.raw)} of {self.raw_want} bytes")
+                self.lock.wait(0.5)
+            data, self.raw_want = bytes(self.raw), 0
+        return np.frombuffer(data, dtype=np.uint32).copy()
 
     def reader(self):
         buf = b""
         while not self.done:
             buf += self.p.read_available(20)
+            with self.lock:
+                if len(self.raw) < self.raw_want and buf:     # an 'R' reply: raw bytes
+                    take = self.raw_want - len(self.raw)
+                    self.raw += buf[:take]
+                    buf = buf[take:]
+                    self.lock.notify_all()
             while len(buf) >= 2:
                 v = buf[0] | (buf[1] << 8)
                 buf = buf[2:]
@@ -161,3 +197,68 @@ class Board:
                     else:
                         self.tokens.append(v)
                     self.lock.notify_all()
+
+
+def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=8192):
+    """Long-context mode on the board (docs/long_context.md): the K/V of every
+    position lives on the host. Expects the image uploaded, prog.program_for(0)
+    loaded, the ring set up ('Q'), 'V 3' sent, b.reader running and 'G' sent.
+
+    Every run waits for 'D' (prefill runs too) and ends with 0xFFFE. Between
+    runs the host reads the finished positions' K/V back from their slots,
+    loads the next run's program and sends its drafts; each run's stream
+    carries the past K/V block of every (layer, head).
+      propose(seq, k) -> up to k drafts (None: no drafts)
+      on_run(info)    called after each run with a dict of what it did
+    Returns the generated tokens."""
+    from tllm.host.kvstore import KVStore
+    kv = KVStore(prog)
+    kmax, S, plen = prog.kmax, prog.S, len(prompt)
+    assert plen + ngen <= S, f"prompt + tokens ({plen} + {ngen}) exceed the context ({S})"
+    seq, pos, runs, sent = list(prompt), 0, 0, 0
+    while len(seq) - plen < ngen and not b.done:
+        t0 = time.time()
+        # ---- this run's batch, by the chip's rules
+        prefill = pos < plen and plen - pos > kmax
+        if prefill:
+            drafts, toks = [], seq[pos:pos + kmax]
+        else:
+            first = seq[pos:plen] if pos < plen else [seq[pos]]
+            k = min(kmax - len(first), S - pos - len(first))
+            drafts = list(propose(seq, k))[:k] if (propose and k > 0) else []
+            toks = first + drafts
+        if runs:
+            b.load_program(prog.program_for(pos))           # the chip waits for 'D' meanwhile
+        b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
+        sent0 = sent
+        for seg in plan.segments(pos, toks, plen, kv):
+            for n, cmd in seg.cmds:
+                with b.lock:
+                    while sent + n > b.credit + prog.ring_size - margin and not b.done:
+                        b.lock.wait(0.5)
+                b.p.write(cmd)
+                sent += n
+        runs += 1
+        with b.lock:                                         # every run ends with 0xFFFE
+            while b.runs_done < runs and not b.done:
+                b.lock.wait(0.5)
+            new = b.tokens[len(seq) - plen:]
+        # the protocol's invariants: a prefill run emits nothing; an emitting run
+        # emits its accepted drafts, then the chip's own token
+        if prefill:
+            assert not new, f"run {runs} (prefill at {pos}) emitted {new}"
+        elif not b.done or new:
+            assert 1 <= len(new) <= len(drafts) + 1 and new[:-1] == drafts[:len(new) - 1], \
+                f"run {runs} at {pos}: drafts {drafts}, tokens {new}"
+        seq += new
+        new_pos = pos + kmax if prefill else (plen - 1 if pos < plen else pos) + len(new)
+        t1 = time.time()
+        if len(seq) - plen < ngen:                           # read the finished positions' K/V back
+            for q in range(pos, new_pos):
+                kv.put(q, b.read(kv.slot_addr(q - pos), prog.kv_store_words))
+        if on_run:
+            on_run(dict(run=runs, pos=pos, batch=len(toks), drafts=drafts, tokens=new,
+                        ring_words=sent - sent0, stream_s=t1 - t0, readback_s=time.time() - t1,
+                        positions_read=new_pos - pos))
+        pos = new_pos
+    return seq[plen:plen + ngen]

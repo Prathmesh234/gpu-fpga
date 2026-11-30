@@ -33,7 +33,8 @@ checkpoint (llama2.c .bin / BitNet safetensors)
 | `host/usb.py` | libusb access to the BL616 bridge; measured line rates (`LINE_RATES`, `LINK_BAUD`) |
 | `host/serialport.py` | the same through the macOS serial driver (<= 3 Mbaud; bring-up only) |
 | `host/resident.py` | `Board`: upload, program load, generation for resident models |
-| `host/stream.py` | streamed models: stream encoding (`StreamPlan`), prompt-lookup drafts, `DraftModel`, the streaming `Board` with credits and run markers |
+| `host/stream.py` | streamed models: stream encoding (`StreamPlan`), prompt-lookup drafts, `DraftModel`, the streaming `Board` with credits, run markers and reads; `run_hostkv`, the long-context run loop |
+| `host/kvstore.py` | long-context mode's host side: `KVStore` (every position's K/V, encoded into per-(layer, head) blocks) and `SimHost` (the same protocol against the simulator) |
 | `models/llama2c.py` | llama2.c float reference (== run.c), tokenizer, quantized variants |
 | `models/bitnet.py` | BitNet b1.58 float reference (exact ternary x int8), tokenizer, dataset helpers |
 | `models/quant.py` | the quantized-arithmetic contract: weight/activation quantizers, exact integer matmul |
