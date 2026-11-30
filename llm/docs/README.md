@@ -20,6 +20,7 @@ Reference:
 | [vpu.md](vpu.md) | the fp32 vector unit: exact arithmetic, microarchitecture, tests |
 | [resident.md](resident.md) | models resident in SDRAM (llama2.c stories260K / 15M) |
 | [bringup.md](bringup.md) | board, tool and host quirks |
+| [microsd.md](microsd.md) | plan (not built): the weights from a microSD card, ~15x the USB link |
 | [models/llama2c.md](models/llama2c.md) | the llama2.c float reference and the arithmetic contract |
 | [models/bitnet.md](models/bitnet.md) | the BitNet b1.58 float reference |
 | [ablations/](ablations/README.md) | every study behind a design decision, with numbers and reproduce commands |

@@ -216,17 +216,26 @@ def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=81
     kmax, S, plen = prog.kmax, prog.S, len(prompt)
     assert plen + ngen <= S, f"prompt + tokens ({plen} + {ngen}) exceed the context ({S})"
     seq, pos, runs, sent = list(prompt), 0, 0, 0
+
+    def batch_at(pos):
+        """(prefill run?, tokens of the batch before drafts, room for drafts) at pos."""
+        if pos < plen and plen - pos > kmax:
+            return True, seq[pos:pos + kmax], 0
+        first = seq[pos:plen] if pos < plen else [seq[pos]]
+        return False, first, min(kmax - len(first), S - pos - len(first))
+
+    early = None        # the next run's drafts, computed while the K/V is read back
     while len(seq) - plen < ngen and not b.done:
         t0 = time.time()
         # ---- this run's batch, by the chip's rules
-        prefill = pos < plen and plen - pos > kmax
-        if prefill:
-            drafts, toks = [], seq[pos:pos + kmax]
+        prefill, first, k = batch_at(pos)
+        if early is not None and early["at"] == (len(seq), k):
+            early["thread"].join()
+            drafts = early["drafts"]
         else:
-            first = seq[pos:plen] if pos < plen else [seq[pos]]
-            k = min(kmax - len(first), S - pos - len(first))
             drafts = list(propose(seq, k))[:k] if (propose and k > 0) else []
-            toks = first + drafts
+        early = None
+        toks = first + drafts
         if runs:
             b.load_program(prog.program_for(pos))           # the chip waits for 'D' meanwhile
         b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
@@ -253,7 +262,18 @@ def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=81
         seq += new
         new_pos = pos + kmax if prefill else (plen - 1 if pos < plen else pos) + len(new)
         t1 = time.time()
-        if len(seq) - plen < ngen:                           # read the finished positions' K/V back
+        if len(seq) - plen < ngen:
+            # the next run's drafts depend only on the tokens: compute them on
+            # another thread while the finished positions' K/V are read back
+            _, _, k_next = batch_at(new_pos)
+            if propose and k_next > 0:
+                early = {"at": (len(seq), k_next), "drafts": []}
+                snapshot = list(seq)
+
+                def work(e=early, s=snapshot, k=k_next):
+                    e["drafts"] = list(propose(s, k))[:k]
+                early["thread"] = threading.Thread(target=work, daemon=True)
+                early["thread"].start()
             for q in range(pos, new_pos):
                 kv.put(q, b.read(kv.slot_addr(q - pos), prog.kv_store_words))
         if on_run:
