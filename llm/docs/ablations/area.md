@@ -41,6 +41,28 @@ and 14% fewer ALU cells than before the feature (2.60k + 793). (A first
 measurement of 2.42k LUT was taken before the part-select fix below: the X
 bits let synthesis delete logic.)
 
+## The biggest cut: the scalar registers in LUT RAM
+
+A per-module synthesis (`synth_gowin -noflatten`) showed the controller as the
+largest block, 2,462 LUT + 682 ALU, and in it the 16 x 32-bit scalar
+register file: 512 flip-flops, each behind a write/reset multiplexer, read
+through two 16:1 multiplexers. It was a register file only because of its
+reset loop. Without the reset (the registers are zero from configuration
+and, as before, keep their values across runs; s0 is never written) synthesis
+maps it to LUT RAM - two copies of 8 RAM16SDP4, one per read port:
+
+| | LUT | ALU | wide MUX | DFF | RAM16SDP4 |
+|---|---|---|---|---|---|
+| register file | 9,578 | 3,485 | 1,232 | 8,590 | 28 |
+| LUT RAM | **8,223** | 3,485 | 1,100 | **8,078** | 44 |
+
+1,355 LUTs and 512 flip-flops gone for 16 LUT-RAM cells (~64 LUT positions):
+**~1,290 LUT positions, 6% of the device**, more than all three earlier cuts
+together. Placed: 79.5% of the LUT positions at 54 MHz and 79.4% at 72 MHz,
+from 84.9% (116 / 118 MHz post-route). The microSD reader now fits (82.3%,
+docs/microsd.md), and the first 72 MHz placement of this netlist that was
+tried, seed 2, passed `make qualify` (docs/bringup.md).
+
 ## A rewrite that did not pay: the ternary unpacker
 
 Standalone, `tern_unpack` measures 676 LUT + 10 ALU + 544 wide muxes, the
@@ -70,6 +92,9 @@ rewrites were dropped.
 - Placement failure, not timing, is the limit on this part; check
   `LUT4 + ALU` against ~87% before adding features, and try another placement
   seed (`SEED=2`) when close to the wall.
+- Look for register files with a reset: a memory written one entry at a time
+  and read through a multiplexer belongs in LUT RAM, and a reset loop is
+  enough to keep it out.
 - Measure a cut in the whole chip (`yosys ... hierarchy -top tllm_top`), not
   one module alone: block RAM inference depends on the registers around a
   memory, so a standalone figure can be several times the real cost.

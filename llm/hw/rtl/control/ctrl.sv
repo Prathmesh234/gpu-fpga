@@ -116,7 +116,15 @@ module ctrl #(
     localparam VOP_QUANT8 = 6'd24;
     localparam DMA_XROW = 4'd3, DMA_SCATTER = 4'd4;
 
+    // Scalar registers s0..s15 in LUT RAM (two copies, one per read port, written
+    // together): no reset - they are zero from configuration and keep their
+    // values across runs, as the reset-only register file did - which lets
+    // synthesis map them to RAM16SDP4 instead of 512 flip-flops with 16:1 read
+    // muxes: ~1,290 fewer LUT positions (docs/ablations/area.md). s0 is never
+    // written, so it reads 0.
     reg [31:0] sreg [0:15];
+    integer si;
+    initial for (si = 0; si < 16; si = si + 1) sreg[si] = 32'd0;
     reg [15:0] tok, plen, ngen, emitted, samp;
     reg [IMEM_AW-1:0] pc;
     reg [127:0] ins;
@@ -253,7 +261,6 @@ module ctrl #(
             st <= S_IDLE; running <= 1'b0; unit <= 2'd0; in_loop <= 1'b0; H <= 0;
             in_loopl <= 1'b0; L <= 0; ls_sd <= 0;
             hs_scr <= 0; hs_xb <= 0; hs_sd <= 0; kvshift <= 0;
-            for (i = 0; i < 16; i = i + 1) sreg[i] <= 32'd0;
             cyc_total <= 0; cyc_vpu <= 0; cyc_mxu <= 0; cyc_dma <= 0; pos <= 0;
         end else begin
             if (running) begin
