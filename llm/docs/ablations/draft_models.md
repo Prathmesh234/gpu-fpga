@@ -39,15 +39,38 @@ For reference, the 3B's own greedy token equals the next text token 57.2%
 
 ## Observations
 
-- **Diminishing returns in kmax.** With alpha ≈ 0.75, going from 8 to 16
-  positions per pass would add only ~10% (a geometric chain gives
-  (1 - a^K) / (1 - a): 3.6 -> 3.9), at the cost of 8 more SDRAM slots and
-  wider per-position state; kmax 8 stays.
+- **kmax: the geometric estimate was too pessimistic.** With alpha ≈ 0.75 a
+  geometric chain gives only ~10% from kmax 8 to 16 ((1 - a^K) / (1 - a):
+  3.6 -> 3.9). Real acceptance is bursty - whole phrases agree at once - and
+  replaying the board's actual outputs (below) gives 13 -> 10 passes (-23%)
+  for a 60-token factual answer and 11 -> 10 for a story at kmax 12, nothing
+  more at 16. The chip now allows kmax up to 15.
 - **Prompt lookup** (drafting by matching the last tokens against earlier
   text, no model) is free but only helps repetitive text: BitNet-large made
   11 tokens in 9 passes with it, against 12 without drafts.
 - A bigger draft (e.g. the 3B itself on the host) would be the oracle and
   would make the chip's work pointless; the draft must stay small.
+
+## Replay on the 3B's real outputs: kmax and drafting policy
+
+`studies/draft_replay.py` replays the host's drafting against the tokens the
+3B produced on the board (its greedy choices) and counts the weight passes;
+with kmax 8 and BitNet-xl it reproduces the board's 13 and 11 passes.
+
+| text | kmax | BitNet-xl | prompt lookup, else xl | xl, lookup where they agree |
+|------|------|-----------|------------------------|-----------------------------|
+| factual, 60 tokens | 8 | 13 | 16 | 12 |
+| | 12 | 10 | 14 | **9** |
+| | 16 | 10 | - | - |
+| story, 25 tokens | 8 | 11 | 12 | 11 |
+| | 12 | 10 | 11 | **10** |
+
+- Prompt lookup alone is worse even on repetitive text: the 3B does not
+  repeat a phrase verbatim the first time, and a wrong lookup draft displaces
+  a right xl draft.
+- Using lookup only where it agrees with xl's first token and offers at least
+  two tokens (`tllm.host.stream.with_lookup`, `run_streamed.py --lookup`)
+  never did worse than xl and saved a pass on the factual text.
 
 ## Reproduce
 
@@ -55,4 +78,5 @@ For reference, the 3B's own greedy token equals the next text token 57.2%
 .venv/bin/python tllm/models/fetch.py bitnet-large bitnet-xl bitnet-3b
 .venv/bin/python studies/classifier_quant.py 3B --eval tinystories wikitext2 --docs 64 --calib c4  # caches 3B states
 .venv/bin/python studies/draft_models.py --target 3B --drafts large xl --docs 64               # ~10 min
+.venv/bin/python studies/draft_replay.py --kmax 8 12 16                                          # ~15 min
 ```

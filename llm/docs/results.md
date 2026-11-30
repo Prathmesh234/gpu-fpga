@@ -18,7 +18,7 @@ streamed models, the weights and drafts.
 | tiny BitNet-shaped test model | — | streamed | bit-exact at kmax 1, 3, 4 with and without drafts | link-bound |
 | BitNet b1.58 large | 0.7 B | streamed from host RAM | bit-exact vs the reference | 125 s per weight pass |
 | **BitNet b1.58 3B** | **3.3 B** | streamed from host RAM | **20/20 and 25/25 tokens bit-exact** | **137 s/token** (factual prompt), 242 s/token (story) |
-| **BitNet b1.58 3B, long context** | **3.3 B** | streamed, KV cache in host RAM | **60/60 tokens bit-exact, to position 66** (the on-board cache stops at 32) | **123 s/token** |
+| **BitNet b1.58 3B, long context** | **3.3 B** | streamed, KV cache in host RAM | **60/60 tokens bit-exact, to position 65** (the on-board cache stops at 32) | **86 s/token** (batches of 12, xl + lookup drafts); 123 s/token with batches of 8 |
 
 ## BitNet b1.58 3B (current configuration)
 
@@ -54,6 +54,11 @@ weights (docs/long_context.md). 60/60 tokens equal the simulator's, 13 passes,
 > largest city in the European Union. It is the capital of the country and the
 > largest city
 
+With batches of up to 12 and drafts from xl, replaced by prompt lookup
+where the two agree (`--kmax 12 --lookup`, the 54 MHz chip), the same 60
+tokens took **9 passes, 5148 s = 86 s/token** - all 60 equal to the
+simulator's again (docs/ablations/tokens_per_pass.md).
+
 ## History of the 3B
 
 | date (Nov 29, 2026) | change | 3B per token |
@@ -62,6 +67,7 @@ weights (docs/long_context.md). 60/60 tokens equal the simulator's, 13 passes,
 | | link at the bridge's real 12.9 Mbaud | 549 s per pass |
 | | + speculative verification with BitNet-xl drafts, drafts in the prompt-finishing run, GPTQ + split classifier | **137 s** |
 | evening | the KV cache in the host's RAM (docs/long_context.md): 60 tokens to position 66 instead of ~25 | **123 s** (more 8-token passes on the longer, repetitive text) |
+| night | batches of up to 12 positions (16-entry per-position state) and prompt lookup where it agrees with xl: 9 passes instead of 13 for the same 60 tokens | **86 s** |
 
 ## BitNet-large (0.7B)
 

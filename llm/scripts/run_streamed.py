@@ -3,9 +3,9 @@
 
     .venv/bin/python scripts/run_streamed.py <large|xl|3B> "<prompt>" [ngen]
         [--kmax K] [--seq N] [--chunk C] [--ochunk O] [--lmchunk L]
-        [--spec | --draft <large|xl>] [--cls absmax|mse|gptq-mse] [--cls-split N] [--hostkv] [--dry]
+        [--spec | --draft <large|xl> [--lookup]] [--cls absmax|mse|gptq-mse] [--cls-split N] [--hostkv] [--dry]
 
-  --kmax K       positions per weight pass (1-8): the prompt is prefilled K at
+  --kmax K       positions per weight pass (1-15): the prompt is prefilled K at
                  a time; with drafts, the current token + K-1 drafts
   --seq N        context length (the 3B's int8 KV cache fits 32 on the board;
                  with --hostkv up to ~1500)
@@ -13,6 +13,7 @@
   --lmchunk L    classifier rows per chunk (needed for kmax > 1 + drafts)
   --spec         speculative verification with prompt-lookup drafts
   --draft M      ... with drafts from host model M (implies --spec)
+  --lookup       ... replaced by prompt lookup where the two agree (tllm.host.stream.with_lookup)
   --cls Q        classifier quantization (studies/classifier_quant.py)
   --cls-split N  int8 classifier rows for token ids < N, int4 for the rest
   --hostkv       long-context mode: the KV cache in the Mac's RAM, read back
@@ -34,7 +35,7 @@ import time
 from tllm.compiler.bitnet import BitnetProgram
 from tllm.compiler.common import image_to_array
 from tllm.host.resident import Board as ResidentBoard
-from tllm.host.stream import Board, DraftModel, StreamPlan, link_bps, lookup_drafts, run_hostkv
+from tllm.host.stream import Board, DraftModel, StreamPlan, link_bps, lookup_drafts, run_hostkv, with_lookup
 from tllm.models import bitnet
 
 
@@ -61,6 +62,10 @@ def main():
     prog = BitnetProgram(model, max_seq=seq, kmax=kmax, chunk=chunk, o_chunk=ochunk, lm_chunk=lm_chunk,
                          cls_quant=cls_quant, cls_split=cls_split, host_kv=hostkv)
     drafter = DraftModel(draft_name, seq + kmax) if draft_name else None
+    # the drafting policy: the host model, prompt lookup, or the model with lookup where they agree
+    propose = drafter.propose if drafter else lookup_drafts
+    if drafter and "--lookup" in a:
+        propose = with_lookup(propose)
     plan = StreamPlan(prog)
     print(f"layout: ring {prog.ring_size} words @ {prog.ring_base}, kv @ {prog.kv_base}, slots {prog.slots} x{kmax}, "
           f"scratch {prog.scratch_top}, xbuf {prog.xbuf_top}; wire bytes/token: "
@@ -103,10 +108,8 @@ def main():
                   f"{r['ring_words'] * 4 / 1e6:.1f} MB in {r['stream_s']:.0f}s, "
                   f"{r['positions_read']} positions read back in {r['readback_s']:.0f}s; "
                   f"{time.time() - t0:.0f}s elapsed]", file=sys.stderr)
-        propose = None
-        if spec:
-            propose = (lambda s, k: drafter.propose(s, k)) if drafter else lookup_drafts
-        out = run_hostkv(b, prog, plan, ptoks, ngen, propose=propose, on_run=on_run, margin=margin)
+        out = run_hostkv(b, prog, plan, ptoks, ngen, propose=propose if spec else None, on_run=on_run,
+                         margin=margin)
         print()
         print("text:", repr(sp.decode(ptoks[1:] + out)))
         print(f"{len(out)} tokens {out} in {time.time() - t0:.0f}s")
@@ -126,7 +129,7 @@ def main():
             if spec and left <= kmax:
                 # the run that ends the prompt also carries drafts after the prompt
                 k = min(kmax - left, max(0, seq - plen))
-                drafts = drafter.propose(seq_toks, k) if drafter else lookup_drafts(seq_toks, k)
+                drafts = propose(seq_toks, k)
                 b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
                 run_toks = seq_toks[pos:plen] + drafts
             else:
@@ -152,7 +155,7 @@ def main():
             pos = len(seq_toks) - 1                            # the newest token is this run's current token
             if spec:
                 k = min(kmax - 1, max(0, seq - len(seq_toks)))
-                drafts = drafter.propose(seq_toks, k) if drafter else lookup_drafts(seq_toks, k)
+                drafts = propose(seq_toks, k)
                 b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
             batch = 1 + len(drafts)
             run_toks = [seq_toks[pos]] + drafts

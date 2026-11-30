@@ -8,6 +8,7 @@ command; this table maps scripts to pages.
 |--------|----------|------|
 | `classifier_quant.py <model>` | which classifier (lm_head) format: absmax / clip search / GPTQ / int8-int4 split - perplexity and argmax agreement, scored exactly as the MXU computes | docs/ablations/classifier.md |
 | `draft_models.py` | which host model should draft for the 3B: agreement and simulated tokens per pass | docs/ablations/draft_models.md |
+| `draft_replay.py` | the host's drafting replayed against the 3B's real board outputs: weight passes per kmax and drafting policy | docs/ablations/draft_models.md |
 | `weight_entropy.py <model>` | could an entropy coder shrink the ternary stream? | docs/ablations/weight_entropy.md |
 | `model_sizes.py` | bytes per token, 8 MiB fit and streaming time for every model x format | docs/ablations/model_sizes.md |
 | `vocab_prune.py <model>` | how much does pruning the classifier to frequent tokens cost? | docs/ablations/model_sizes.md |

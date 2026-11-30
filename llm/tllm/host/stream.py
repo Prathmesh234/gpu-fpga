@@ -94,6 +94,21 @@ def lookup_drafts(seq, k, nmax=4):
     return []
 
 
+def with_lookup(propose):
+    """A drafting policy: the draft model's proposal, unless prompt lookup
+    (the continuation of an earlier occurrence of the last tokens) agrees with
+    it on the first token and offers at least two - then the lookup's, which
+    on repetitive text is often long and right. Replayed against the 3B's real
+    outputs at kmax 12: 9 passes instead of 10 for a 60-token factual answer,
+    10 as before for a 25-token story; lookup alone is worse on both
+    (docs/ablations/draft_models.md)."""
+    def policy(seq, k):
+        d = list(propose(seq, k))
+        look = lookup_drafts(seq, k)
+        return look if (len(look) > 1 and d and look[0] == d[0]) else d
+    return policy
+
+
 def _link_bps():
     from tllm.host.usb import LINK_BAUD, line_rate
     return line_rate(LINK_BAUD) or LINK_BAUD

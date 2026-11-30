@@ -111,3 +111,26 @@ seconds = streaming + K/V readback:
 drafts and hit the kmax 8 cap - on text this repetitive a larger batch would
 pay off; the story prompt (2.3 per pass) never reached it.
 
+## BitNet 3B, the same 60 tokens with batches of up to 12
+
+`--kmax 12 --lookup` (BitNet-xl drafts, replaced by prompt lookup where the
+two agree on the first token), host-held KV, the 54 MHz chip; seconds =
+streaming + K/V readback. Exactly the passes `studies/draft_replay.py`
+predicted.
+
+| pass | positions | chip emitted | seconds |
+|------|-----------|--------------|---------|
+| 1 | 0-11 | " Paris." (2) | 553 + 22 |
+| 2 | 7-18 | " It is the largest city in France and the second" (10) | 549 + 32 |
+| 3 | 17-28 | " largest city in Europe" (4) | 550 + 13 |
+| 4 | 21-32 | ". It is the" (4) | 551 + 13 |
+| 5 | 25-36 | " capital of the country" (4) | 551 + 13 |
+| 6 | 29-40 | all 11 + 1 (12) | 552 + 39 |
+| 7 | 41-52 | " capital" (1) | 553 + 3 |
+| 8 | 42-53 | all 11 + 1 (12) | 561 + 39 |
+| 9 | 54-65 | all 11 + 1 (12; 11 needed) | 555 + 0 |
+
+60 tokens in 9 passes (6.7 per pass) instead of 13, 5148 s instead of 7381 s.
+Reading back up to 12 positions costs up to 39 s (7% of a pass) - the
+host-held cache's price for big batches.
+

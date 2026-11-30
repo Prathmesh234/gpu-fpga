@@ -90,6 +90,9 @@ tokens; RoPE rows for S positions stay in SDRAM (200 words each).
 first 20 tokens are also those of the on-board-cache run in docs/results.md),
 in 13 weight passes, 7381 s: **123 s per token**, on the 54 MHz chip. (The
 repetition is greedy decoding's own; the reference repeats identically.)
+With batches of up to 12 and prompt lookup where it agrees with xl's drafts
+(`--kmax 12 --lookup`): the same 60 tokens in 9 passes, 5148 s, **86 s per
+token**, again all equal to the simulator's.
 
 What the host-held cache cost: 197 s of K/V readback (2.7%; 3.2 s per final
 position) and the past K/V in the stream, which grew each pass from 0 to

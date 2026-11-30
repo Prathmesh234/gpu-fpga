@@ -2,17 +2,20 @@
 
 TLLM is an LLM inference chip, designed from scratch in SystemVerilog, for the
 Sipeed Tang Nano 20K (Gowin GW2AR-18C: 20k LUTs, 46 block RAMs, 8 MB SDRAM).
-It runs **BitNet b1.58 3B** - 3.3 billion parameters - at **137 s per token**,
-bit-exact against its reference model:
+It runs **BitNet b1.58 3B** - 3.3 billion parameters - bit-exact against its
+reference model, at **86 s per token** on this 60-token answer (9 weight
+passes; a story, where drafts are guessed less often, takes ~240 s per token):
 
 > The capital of France is **Paris. It is the largest city in France and the
-> second largest city in Europe. It is the**
+> second largest city in Europe. It is the capital of the country and the
+> largest city in the European Union. It is the capital of the country and the
+> largest city in the European Union. It is the capital of the country and the
+> largest city**
 
-20 tokens in 5 weight passes on the board (docs/results.md). With its KV
-cache in the Mac's RAM it continues past the 32 positions the board can hold:
-60 tokens, all bit-exact, at 123 s/token (docs/long_context.md). Smaller models
-run entirely on the chip: llama2.c stories260K at 541 tokens/s, stories15M at
-32 tokens/s (on the 72 MHz chip).
+The KV cache lives in the Mac's RAM, so the context is not limited by the
+board's 8 MB (docs/long_context.md); results and history: docs/results.md.
+Smaller models run entirely on the chip: llama2.c stories260K at 541
+tokens/s, stories15M at 32 tokens/s (on the 72 MHz chip).
 
 ## How it works
 
@@ -29,9 +32,10 @@ run entirely on the chip: llama2.c stories260K at 541 tokens/s, stories15M at
   (docs/ablations/link_rates.md).
 - **Each pass serves up to 15 positions.** A pass costs 549 s of link time
   however much the chip computes with it, so the prompt is prefilled in one
-  pass, and in generation a small model on the Mac (BitNet-xl) drafts up to 14
-  tokens that the chip verifies together, keeping the ones its own 3B agrees
-  with - the output is exactly greedy decoding (docs/speculative.md).
+  pass, and in generation a small model on the Mac (BitNet-xl, helped by
+  prompt lookup where the two agree) drafts up to 14 tokens that the chip
+  verifies together, keeping the ones its own 3B agrees with - the output is
+  exactly greedy decoding (docs/speculative.md).
 - **Everything is verified against a bit-exact simulator.** `tllm/iss/`
   models the chip instruction by instruction; RTL simulation and the board must
   reproduce its tokens exactly (docs/verification.md).
