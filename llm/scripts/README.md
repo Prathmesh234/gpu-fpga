@@ -37,6 +37,7 @@ Everything that talks to the board needs the right bitstream loaded
 |--------|-------------|----------|
 | `bringup/baudmeter.py` | `baudmeter_top` | the bridge's real line rate for every divisor encoding |
 | `bringup/linktest2.py <baud> up\|down ...` | `linktest2_top` | host->FPGA / FPGA->host throughput and losslessness |
+| `bringup/link_in.py [gap] [bytes]` | `linktest2_top` | FPGA->host: the bridge's forwarding rate under different host read strategies (latency timer, read size, concurrent readers) |
 | `bringup/linktest.py` | `linktest_top` | the first echo test (macOS driver) |
 | `bringup/burstprobe.py <baud>` | `linktest_top` | largest lossless write burst through the macOS driver |
 | `bringup/memtest.py` | `memtest_top` | full 8 MB SDRAM write/read test with bandwidth |

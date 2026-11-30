@@ -15,7 +15,7 @@ arrives over that UART.
 | host -> FPGA at 12.905M | **1290 KB/s, lossless over 300 MB** (receiver at 54 MHz, 4.2 clocks per bit; 5.6 on the 72 MHz chip) |
 | host -> FPGA at "8M" (7.844M) | 784 KB/s, lossless (the previous link) |
 | host -> FPGA at 3M (macOS driver) | 270 KB/s, needs <= 64-byte paced writes |
-| FPGA -> host | lossless only at <= ~54 KB/s (`TX_GAP` 1000 clocks per byte at 54 MHz, 1350 at 72 MHz), at any rate: a limit of the bridge |
+| FPGA -> host | the bridge forwards at most ~80 KB/s and drops bytes beyond; the chip sends 67.5 KB/s (`TX_GAP` 800 clocks per byte at 54 MHz, 1067 at 72 MHz), lossless over 10 MB (until the sweep it sent 54 KB/s) |
 | round trip (1 byte) | 1.1 ms minimum, 6.0 ms median |
 
 Consequences for the design: weight streaming is capped at 1.29 MB/s, so a

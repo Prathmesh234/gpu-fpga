@@ -31,7 +31,10 @@ module tllm_top #(
     parameter integer BAUD    = 12_904_800,   // the BL616's real rate when asked for 12M (scripts/bringup/baudmeter.py)
     parameter integer RD_LAT  = 3,
     parameter integer CAP_NEG = 0,
-    parameter integer TX_GAP  = 1000,
+    // FPGA -> host: one byte every TX_GAP clocks. The bridge forwards at most
+    // ~80 KB/s and drops bytes beyond that; 67.5 KB/s (800 clocks at 54 MHz,
+    // 1067 at 72) is lossless with margin (docs/ablations/link_rates.md).
+    parameter integer TX_GAP  = ((PLL_MHZ == 67 ? 67_500_000 : PLL_MHZ * 1_000_000) + 33_750) / 67_500,
     parameter integer SD      = 0       // 1: the microSD card reader (hw/rtl/io/sd_reader.sv)
 ) (
     input  wire        clk,

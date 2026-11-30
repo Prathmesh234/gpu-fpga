@@ -10,7 +10,8 @@ really 7.844 Mbaud and "12M" is 12.905 Mbaud, which is why a receiver built
 for 12.000M failed. Built for the measured rate, the link runs at **1290 KB/s,
 lossless over 300 MB** - 1.65x the 784 KB/s of "8M" (which was itself 100% of
 its real 7.844M line). The 3B's weight pass went from 890 s to 549 s.
-FPGA -> host stays at ~54 KB/s (a limit of the bridge's IN path).
+FPGA -> host is limited by the bridge's IN path to ~80 KB/s; 67 KB/s is
+lossless with margin (it was run at 54 KB/s until the gap was swept).
 
 ## Method
 
@@ -51,12 +52,38 @@ Host -> FPGA, FPGA receiver built for the measured rate:
 | 12.9048M | 108 MHz | 20 MB | 0 | 1288.1 KB/s |
 | **12.9048M** | **54 MHz** | **300 MB** | **0** | **1290.4 KB/s** |
 
-FPGA -> host at 12.9048M, FPGA sending one byte every `gap` clocks (54 MHz):
+FPGA -> host at 12.9048M, FPGA sending one byte every `gap` clocks (54 MHz;
+`scripts/bringup/linktest2.py 12904800 down <bytes> <gap> --usb`):
 
-| gap (clocks) | result |
-|--------------|--------|
-| 0, 20, 60, 200 | bytes lost (bridge) |
-| 1000 | lossless, 53.9 KB/s |
+| gap (clocks) | bytes | result |
+|--------------|-------|--------|
+| 0, 20, 60, 200 | | bytes lost (bridge) |
+| 300 / 400 / 500 / 600 | 2 MB | bytes lost; the received rate saturates at 78-81 KB/s |
+| 700 | 5 MB | lossless, 77.0 KB/s (3% below the saturation) |
+| **800** | **10 MB** | **lossless, 67.4 KB/s** |
+| 900 | 10 MB | lossless, 59.9 KB/s |
+| 1000 | | lossless, 53.9 KB/s (the chip's setting until now) |
+
+The bridge forwards at most ~80 KB/s to the host. The chip's `TX_GAP` moves
+to 800 clocks at 54 MHz (67 KB/s, 15% below that, so a busy host has margin):
++25% for every reply and the long-context K/V readback.
+
+**Is that limit the bridge's, or the host's way of reading?** The bridge's.
+`scripts/bringup/link_in.py` sends 400,000 bytes at 540 KB/s (gap 100) and
+reads them with different strategies:
+
+| host side | bytes received | first lost byte |
+|-----------|----------------|-----------------|
+| FTDI latency timer 1, 2, 16 ms (16 KB reads) | 71,432 | 9,212 |
+| reads of 512 B, 16 KB, 64 KB | 71,432 | 9,212 |
+| 2 and 4 threads reading concurrently (several IN transfers outstanding) | 71,432 - 71,486 | - |
+
+Every strategy gets the same bytes, which fits a bridge with a ~9 KB buffer
+that empties at ~80 KB/s: 9 KB + 0.74 s x 80 KB/s = 71 KB. The bytes come in
+bursts of 4,590 (9 full 510-byte packets), so the host is not polling too
+slowly. Nothing on the Mac changes it; a reply stream above ~80 KB/s
+needs other firmware in the bridge. (The ~9 KB buffer also means short
+bursts at the full line rate are lossless - only the average matters.)
 
 ## Consequences
 
