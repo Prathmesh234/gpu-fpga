@@ -11,6 +11,15 @@ make rtl-system     # ~40 min (full-chip simulations are slow)
 make sim-spec       # any single test
 ```
 
+The ring testbench (`tb/tb_ring.sv`) feeds the host's bytes straight into the
+command parser, one per 4 clocks by default. `-DINJ_GAP=50 -DINJ_JITTER=3000`
+paces them like the board's link instead (~52 clocks per byte at 67.5 MHz,
+with random pauses like the gaps between USB packets), so the chip waits on
+the stream the way it does on the board. The long-context test passes that
+way too (5 tokens, 12 K/V readbacks byte-exact; ~1.5 h of simulation), which
+is how a placement-dependent board fault was ruled out as an RTL bug
+(docs/bringup.md).
+
 | make target | testbench | vectors from | checks |
 |-------------|-----------|--------------|--------|
 | `sim-fifo` | `tb/tb_fifo.sv` | (self-checking) | FWFT FIFO under random valid/ready, then full rate |

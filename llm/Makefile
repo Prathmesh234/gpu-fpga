@@ -5,6 +5,7 @@
 #   make test-quick    Python tests + the fast RTL unit tests (~2 min)
 #   make bitstream     the chip (67.5 MHz, 12.9 Mbaud link) -> build/tllm67.fs
 #   make flash         load build/tllm67.fs into the FPGA (SRAM, until power-off)
+#   make flash54       ... the 54 MHz chip, for long streamed (3B) runs
 #   make board-test    bit-exact checks on the board (needs the chip flashed)
 #
 # Tools: python venv in .venv (see README.md), iverilog/vvp, and the OSS CAD
@@ -24,7 +25,7 @@ SIM       := build/sim
 
 # The streamed-model tests share build/ring_t/, so tests never run in parallel.
 .NOTPARALLEL:
-.PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system bitstream54 \
+.PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system bitstream54 flash54 \
         sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd \
         sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-hostkv \
         isa bitstream flash board-test board-soak
@@ -123,11 +124,17 @@ isa:                              # regenerate hw/rtl/include/isa_fields.svh fro
 bitstream:
 	SEED=2 FREQ=68 bash hw/build.sh tllm_top tllm67 -set PLL_MHZ 67 -set RD_LAT 3 -set CAP_NEG 0 -set BAUD 12904800 -set TX_GAP 1250
 
+# 54 MHz: the most timing margin. Streamed models are link-bound and lose nothing
+# here, so long 3B runs use it (make flash54). SEED=1 is the placement that
+# passed make board-soak.
 bitstream54:
-	FREQ=54 bash hw/build.sh tllm_top tllm54 -set PLL_MHZ 54 -set RD_LAT 3 -set CAP_NEG 1 -set BAUD 12904800
+	SEED=1 FREQ=54 bash hw/build.sh tllm_top tllm54 -set PLL_MHZ 54 -set RD_LAT 3 -set CAP_NEG 1 -set BAUD 12904800
 
 flash:
 	. $(OSS) && openFPGALoader -b tangnano20k build/tllm67.fs
+
+flash54:
+	. $(OSS) && openFPGALoader -b tangnano20k build/tllm54.fs
 
 board-test:                       # every check compares the board with the bit-exact reference
 	$(PY) scripts/run_resident.py $(STORIES) $(TOKENIZER) "Once upon a time" 40 --check --vpu-ref
