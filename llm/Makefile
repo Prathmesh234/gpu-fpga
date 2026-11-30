@@ -142,19 +142,25 @@ dsp-check:
 bitstream:
 	SEED=1 FREQ=54 bash hw/build.sh tllm_top tllm54 -set PLL_MHZ 54 -set RD_LAT 3 -set CAP_NEG 1 -set BAUD 12904800
 
-# The fast chip for resident models: 72 MHz (+33%; the SDRAM's limit). Above
-# 54 MHz most placements fail on the board although nextpnr passes them
-# (docs/bringup.md), so FAST_SEED must name one that passed make qualify for
-# this netlist.
-FAST_SEED ?= 2
+# The fast chip for resident models: 72 MHz (+33%; the SDRAM's limit) or 67.5
+# (+25%). Above 54 MHz most placements fail on the board although nextpnr
+# passes them (docs/bringup.md), so a fast build names its clock and a seed,
+# and is used only after make qualify. No placement of this netlist has
+# qualified yet at 72 MHz (seeds 1, 3, 4, 5 fail on the board, 2 does not
+# place).
+FAST_MHZ ?= 72
+FAST_SEED ?=
+FAST_PLL := $(if $(filter 67,$(FAST_MHZ)),67,$(FAST_MHZ))
+FAST_GAP := $(if $(filter 67,$(FAST_MHZ)),1250,1350)
 bitstream-fast:
-	SEED=$(FAST_SEED) FREQ=72 bash hw/build.sh tllm_top tllm72 -set PLL_MHZ 72 -set RD_LAT 3 -set CAP_NEG 0 -set BAUD 12904800 -set TX_GAP 1350
+	@test -n "$(FAST_SEED)" || { echo "make bitstream-fast FAST_SEED=n [FAST_MHZ=72|67]: name a placement seed, then make qualify it"; exit 2; }
+	SEED=$(FAST_SEED) FREQ=$$(( $(FAST_MHZ) + 1 )) bash hw/build.sh tllm_top tllm_fast -set PLL_MHZ $(FAST_PLL) -set RD_LAT 3 -set CAP_NEG 0 -set BAUD 12904800 -set TX_GAP $(FAST_GAP)
 
 flash:
 	. $(OSS) && openFPGALoader -b tangnano20k build/tllm54.fs
 
 flash-fast:
-	. $(OSS) && openFPGALoader -b tangnano20k build/tllm72.fs
+	. $(OSS) && openFPGALoader -b tangnano20k build/tllm_fast.fs
 
 board-test:                       # every check compares the board with the bit-exact reference
 	$(PY) scripts/run_resident.py $(STORIES) $(TOKENIZER) "Once upon a time" 40 --check --vpu-ref

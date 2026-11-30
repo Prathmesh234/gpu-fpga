@@ -16,6 +16,7 @@ position, layer, head and word are printed).
      shows up here as occasional mismatches; `make board-soak` runs 10.
 """
 import argparse
+import signal
 import struct
 import sys
 import threading
@@ -44,7 +45,9 @@ def build(model, **kw):
 
 
 def board_run(model, mode, truth, sim):
-    """One long-context run on the board; returns (ok, summary line)."""
+    """One long-context run on the board; returns (ok, summary line). A chip
+    that stops answering ends the process (SIGALRM) instead of hanging it."""
+    signal.alarm(300)
     stores = []
 
     class Recording(kvstore.KVStore):                # keeps the board run's store

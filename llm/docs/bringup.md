@@ -80,11 +80,14 @@ Facts about the Tang Nano 20K and the open-source flow that cost time to find.
   failed somewhere. Every bitstream is qualified on the board, and the build
   targets name the placement seed that passed.
 - **Current clocks.** `make bitstream`: 54 MHz, where every netlist so far had
-  a qualifying placement (the batch-widened netlist: seed 1); the 3B is
-  link-bound and loses nothing there. `make bitstream-fast`: 72 MHz for the
-  resident models, with `FAST_SEED` set to a placement that passed `make
-  qualify` (the widened netlist's seed 1 failed it; 7 of 11 placements tried
-  above 54 MHz have failed).
+  a qualifying placement; the 3B is link-bound and loses nothing there. `make
+  bitstream-fast FAST_SEED=n [FAST_MHZ=72|67]`: a faster chip for the resident
+  models, used only after `make qualify`. For the batch-widened netlist no
+  72 MHz placement has qualified: seeds 1, 3, 4 and 5 fail on the board
+  (seed 5 passes everything but the long-context runs, the most sensitive
+  test), seed 2 does not place - 11 of 15 placements tried above 54 MHz have
+  failed. The board tests now stop on a watchdog, so a chip that stops
+  answering fails `make qualify` instead of hanging it.
 - Placement, not timing, is the binding limit: nextpnr finds no legal
   placement above ~87-88% of the LUT positions (LUT4 + ALU). A different
   placement seed (`SEED=2`) sometimes helps near the wall

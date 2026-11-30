@@ -2,6 +2,7 @@
 """Board smoke test of the streamed-weights path: the tiny random BitNet-shaped
 model from hw/sim/vectors/gen_ring_test.py, streamed by the same code as scripts/run_streamed.py,
 compared token by token with the bit-exact system reference."""
+import signal
 import struct
 import sys
 import threading
@@ -65,4 +66,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.alarm(600)        # a chip that stops answering fails the test instead of hanging it
     main()

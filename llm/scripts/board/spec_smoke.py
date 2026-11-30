@@ -6,6 +6,7 @@ in the bit-exact reference. Prints how many weight passes were needed.
   .venv/bin/python scripts/board/spec_smoke.py [oracle|half|none] [--kmax K]
 --kmax K: batches of up to K positions (default 4; up to 15: the chip's
 per-position state is 16 deep)."""
+import signal
 import struct
 import sys
 import threading
@@ -107,4 +108,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.alarm(600)        # a chip that stops answering fails the test instead of hanging it
     main()
