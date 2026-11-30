@@ -35,6 +35,7 @@ hw/
 | `sdram_stream` | `rtl/memory/sdram_stream.sv` | full-page burst SDRAM controller | 162 / 160 / 215 / 0 |
 | `fifo_fwft` | `rtl/memory/fifo_fwft.sv` | first-word-fall-through FIFO, full throughput | small |
 | `host_if` | `rtl/io/host_if.sv` | host command parser, SDRAM loader, ring writer, draft RAM, message FIFO | 1,643 / 527 / 1,002 / 0 |
+| `sd_reader` | `rtl/io/sd_reader.sv` | microSD card in SD bus mode: command frames, multi-block reads on 1 or 4 lines with CRC16 checks, clock stop between blocks (only with `SD = 1`; docs/microsd.md) | +404 / 47 / 319 / 0 in the chip |
 | `uart_rx_fast` / `uart_tx_fast` / `tx_throttle` | `rtl/io/uart_fast.sv` | UART with a fractional bit period; TX spacing for the bridge | 38 / 15 / 40 / 0 (RX) |
 | `sys_pll`, `por_reset` | `rtl/board/pll.sv` | rPLL presets 54..108 MHz; reset after lock | — |
 
@@ -49,6 +50,7 @@ placed whole chip is the authoritative number, docs/ablations/area.md).
 | `BAUD` | 12_904_800 | the bridge's real "12M" line rate (docs/ablations/link_rates.md) |
 | `RD_LAT`, `CAP_NEG` | 3, 1 (fast chip: 3, 0) | SDRAM read capture: cycles and edge (falling at 54 MHz; rising at 67.5 / 72 MHz) |
 | `TX_GAP` | 1000 (fast chip: 1350) | clocks between transmitted bytes (the bridge's FPGA->host limit, ~54 KB/s) |
+| `SD` | 0 | 1: the microSD card reader and its host commands (docs/microsd.md) |
 
 ## Build and load
 

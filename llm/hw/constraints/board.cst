@@ -1,18 +1,20 @@
 // ============================================================================
-// Tang Nano 20K (GW2AR-LV18QN88C8/I7) physical pin constraints for tiny-gpu.
-// Top module: top  (src/top.sv)
-//
-// Pin numbers verified against the Sipeed Tang Nano 20K schematic / wiki:
-//   - 27 MHz crystal -> PIN 4
-//   - LED0..LED5     -> PIN 15,16,17,18,19,20  (active-LOW)
-//   - UART TX/RX     -> PIN 69 / PIN 70        (onboard USB-serial)
+// Tang Nano 20K (GW2AR-LV18QN88C8/I7) pin constraints for the TLLM chip
+// (hw/rtl/tllm_top.sv). The SDRAM pins are placed by the flow.
+//   - 27 MHz crystal -> pin 4
+//   - LED0..LED5     -> pins 15..20 (active low)
+//   - UART TX/RX     -> pins 69 / 70 (the BL616 USB bridge)
+//   - microSD (TF) slot -> CLK 83, CMD 82, DAT0 84, DAT3 81 (verified with the
+//     SPI-mode probe, hw/bringup/spibridge_top.sv); DAT1 85 and DAT2 80 are
+//     from Sipeed's pinout, not yet checked on the board (inputs only, so a
+//     wrong pin is harmless: 4-bit reads would fail their CRC, 1-bit mode works)
 // ============================================================================
 
 // ---- 27 MHz system clock ----
 IO_LOC  "clk" 4;
 IO_PORT "clk" IO_TYPE=LVCMOS33 PULL_MODE=UP;
 
-// ---- UART -> onboard USB-serial bridge (BL616), 115200 8N1 ----
+// ---- UART -> onboard USB-serial bridge (BL616) ----
 // FPGA TX is PIN 69, FPGA RX is PIN 70 on the Tang Nano 20K.
 IO_LOC  "uart_tx_out" 69;
 IO_PORT "uart_tx_out" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
@@ -33,21 +35,16 @@ IO_PORT "led[4]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
 IO_LOC  "led[5]" 20;
 IO_PORT "led[5]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
 
-// ---- HDMI (DVI 640x480): TMDS pairs, true LVDS (src/hdmi.sv) ----
-// Pins and IO type from apicula's examples/tangnano20k.cst (its DVI example).
-IO_LOC  "tmds_clk_p" 33;
-IO_PORT "tmds_clk_p" IO_TYPE=LVDS25 PULL_MODE=NONE;
-IO_LOC  "tmds_clk_n" 34;
-IO_PORT "tmds_clk_n" IO_TYPE=LVDS25 PULL_MODE=NONE;
-IO_LOC  "tmds_d_p[0]" 35;
-IO_PORT "tmds_d_p[0]" IO_TYPE=LVDS25 PULL_MODE=NONE;
-IO_LOC  "tmds_d_n[0]" 36;
-IO_PORT "tmds_d_n[0]" IO_TYPE=LVDS25 PULL_MODE=NONE;
-IO_LOC  "tmds_d_p[1]" 37;
-IO_PORT "tmds_d_p[1]" IO_TYPE=LVDS25 PULL_MODE=NONE;
-IO_LOC  "tmds_d_n[1]" 38;
-IO_PORT "tmds_d_n[1]" IO_TYPE=LVDS25 PULL_MODE=NONE;
-IO_LOC  "tmds_d_p[2]" 39;
-IO_PORT "tmds_d_p[2]" IO_TYPE=LVDS25 PULL_MODE=NONE;
-IO_LOC  "tmds_d_n[2]" 40;
-IO_PORT "tmds_d_n[2]" IO_TYPE=LVDS25 PULL_MODE=NONE;
+// ---- microSD slot, SD bus mode (driven only with tllm_top's SD = 1) ----
+IO_LOC  "sd_clk" 83;
+IO_PORT "sd_clk" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC  "sd_cmd" 82;
+IO_PORT "sd_cmd" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC  "sd_dat[0]" 84;
+IO_PORT "sd_dat[0]" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "sd_dat[1]" 85;
+IO_PORT "sd_dat[1]" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "sd_dat[2]" 80;
+IO_PORT "sd_dat[2]" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "sd_dat[3]" 81;
+IO_PORT "sd_dat[3]" IO_TYPE=LVCMOS33 PULL_MODE=UP;

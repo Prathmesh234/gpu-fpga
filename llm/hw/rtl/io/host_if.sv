@@ -11,9 +11,20 @@
 //   0x8000 | k      ring credit: the chip has consumed k*4096 ring words (k mod 2^14)
 //   0xFFFE          end of one run's tokens (speculative mode, 'V 1')
 //   0xFFFF          end of generation
+//   0xFFFD / 0xFFFC a card segment ('K') is in the ring / ... with CRC errors (SD = 1)
 // Command replies ('e', 'q', checksums, stats, 'R' data) are raw bytes; the
 // host only issues those while nothing is running.
-module host_if (
+//
+// SD = 1 adds the microSD commands (docs/microsd.md; the reader is
+// hw/rtl/io/sd_reader.sv):
+//   'F' f[6]       the 48-bit command frame (little endian, CRC7 included) for X / K
+//   'X' r[1]       send it; reply the last 48 bits of an r-bit response (6 bytes, LSB first)
+//   'J' d[1] w[1]  SD clock half-period d system clocks; w: 4 data lines
+//   'K' m[1] n[3]  like 'T', but the payload is read from the card: the frame
+//                  is a CMD18 at the segment's first block; then 0xFFFD (or 0xFFFC)
+module host_if #(
+    parameter integer SD = 0
+) (
     input  wire        clk,
     input  wire        rst,
     input  wire [7:0]  rxd,
@@ -51,6 +62,22 @@ module host_if (
     output reg         dr_valid,
     output reg  [3:0]  dr_nd,
 
+    // microSD reader control (SD = 1)
+    output reg  [7:0]  sd_div,
+    output reg         sd_wide,
+    output reg         sd_cmd_go,
+    output reg         sd_rd_go,
+    output reg  [47:0] sd_frame,
+    output reg  [7:0]  sd_rlen,
+    output wire        sd_stop,
+    output wire        sd_hold,
+    input  wire [47:0] sd_resp,
+    input  wire        sd_cmd_done,
+    input  wire        sd_rd_done,
+    input  wire [7:0]  sd_byte_d,
+    input  wire        sd_byte_v,
+    input  wire [7:0]  sd_crc_err,
+
     // ring configuration / fill level
     output reg  [20:0] ring_base,
     output reg  [4:0]  ring_lg,
@@ -71,7 +98,7 @@ module host_if (
 );
     localparam H_CMD = 4'd0, H_ARGS = 4'd1, H_WDATA = 4'd2, H_IMEM = 4'd3, H_PROMPT = 4'd4,
                H_SUM = 4'd6, H_RD = 4'd7, H_RDWAIT = 4'd8, H_WDRAIN = 4'd9, H_TDATA = 4'd10,
-               H_DRAFT = 4'd11;
+               H_DRAFT = 4'd11, H_XWAIT = 4'd12, H_KDATA = 4'd13, H_KWAIT = 4'd14;
     reg [3:0]   hs;
     reg [7:0]   hcmd;
     reg [2:0]   hai, nargs;
@@ -114,6 +141,16 @@ module host_if (
     wire       w_pop = sd_wreq;
     assign busy = (w_left != 0) || sd_valid;
 
+    // ---- 'K': a card segment, read into the ring like a 'T' payload ----
+    reg         k_msg_pend;
+    reg  [15:0] k_msg;
+    reg  [7:0]  k_err0;                  // CRC error count when the segment started
+    assign sd_hold = (wf_cnt > 11'd384); // word FIFO nearly full: stop the card between blocks
+    assign sd_stop = (hs == H_KWAIT);    // the segment is complete: end the read after this block
+    // payload bytes: from the UART for 'T', from the card for 'K'
+    wire        pb_v = (hs == H_TDATA) ? rxv : (SD != 0 && hs == H_KDATA) ? sd_byte_v : 1'b0;
+    wire [7:0]  pb_d = (SD != 0 && hs == H_KDATA) ? sd_byte_d : rxd;
+
     // ---- ternary unpacker for 'T' mode 1 ----
     reg  [7:0] tb_d; reg tb_v;
     wire [31:0] tu_w; wire tu_v;
@@ -131,10 +168,12 @@ module host_if (
     always @(posedge clk) begin
         tx_v <= 1'b0; wf_v <= 1'b0; im_we <= 4'd0; pr_we <= 1'b0; run_start <= 1'b0;
         mq_v <= 1'b0; mq_pop <= 1'b0; tb_v <= 1'b0; ring_reset <= 1'b0; dr_we <= 1'b0; dr_valid <= 1'b0;
+        sd_cmd_go <= 1'b0; sd_rd_go <= 1'b0;
         if (rst) begin
             hs <= H_CMD; rep_n <= 0; msg_hi_pend <= 1'b0; cr_pend <= 1'b0; sd_valid <= 1'b0; stats_pend <= 1'b0;
             w_left <= 0; w_issued <= 1'b0; ring_written <= 0; ring_base <= 21'd0; ring_lg <= 5'd8;
             w_reserved <= 11'd0; spec_en <= 1'b0; spec_all <= 1'b0;
+            k_msg_pend <= 1'b0; sd_div <= 8'd68; sd_wide <= 1'b0;
         end else begin
             // ---------------- messages in ----------------
             if (tok_valid) begin
@@ -142,6 +181,7 @@ module host_if (
                 if (credit_valid) begin cr_pend <= 1'b1; cr_msg <= credit_msg; end
             end else if (credit_valid) begin mq_d <= credit_msg; mq_v <= 1'b1; end
             else if (cr_pend) begin mq_d <= cr_msg; mq_v <= 1'b1; cr_pend <= 1'b0; end
+            else if (k_msg_pend) begin mq_d <= k_msg; mq_v <= 1'b1; k_msg_pend <= 1'b0; end
             // ---------------- TX: messages first, then replies ----------------
             if (msg_hi_pend) begin
                 if (tx_room) begin tx_d <= msg_hi; tx_v <= 1'b1; msg_hi_pend <= 1'b0; end
@@ -189,6 +229,10 @@ module host_if (
                         "T", "Q", "G": begin nargs <= 3'd4; hs <= H_ARGS; end
                         "I": begin nargs <= 3'd2; hs <= H_ARGS; end
                         "V", "D": begin nargs <= 3'd1; hs <= H_ARGS; end
+                        "F": if (SD != 0) begin nargs <= 3'd6; hs <= H_ARGS; end
+                        "X": if (SD != 0) begin nargs <= 3'd1; hs <= H_ARGS; end
+                        "J": if (SD != 0) begin nargs <= 3'd2; hs <= H_ARGS; end
+                        "K": if (SD != 0) begin nargs <= 3'd4; hs <= H_ARGS; end
                         default: ;
                     endcase
                 end
@@ -211,16 +255,27 @@ module host_if (
                                 h_sum <= 0; h_xor <= 0;
                                 hs <= (hcmd == "C") ? H_WDRAIN : H_RD;
                             end
-                            "T": begin
+                            "F": if (SD != 0) begin sd_frame <= {rxd, hargs[47:8]}; hs <= H_CMD; end
+                            "X": if (SD != 0) begin sd_rlen <= rxd; sd_cmd_go <= 1'b1; hs <= H_XWAIT; end
+                            "J": if (SD != 0) begin
+                                sd_div <= hargs[47:40]; sd_wide <= rxd[0];
+                                rep <= {56'd0, 8'h6A}; rep_n <= 5'd1; hs <= H_CMD;      // 'j'
+                            end
+                            "T", "K": begin
                                 // mode[1] n[3]: mode 0 n = ring words (4n bytes follow);
-                                // mode 1 n = 16-byte base-3 groups (5n ring words)
+                                // mode 1 n = 16-byte base-3 groups (5n ring words).
+                                // 'K': the bytes come from the card (a CMD18 at sd_frame)
+                                if (SD != 0 && hcmd == "K") begin
+                                    sd_rd_go <= 1'b1; k_err0 <= sd_crc_err;
+                                end
                                 tmode  <= hargs[24];
                                 w_ring <= 1'b1;
                                 // add to (not replace) what earlier T commands still have to
                                 // write: their words may still be in the FIFO / unpacker
                                 w_left <= w_left + (hargs[24] ? ({rxd, hargs[47:32]} << 2) + {rxd, hargs[47:32]} : {rxd, hargs[47:32]});
                                 left   <= hargs[24] ? ({rxd, hargs[47:32]} << 4) : {rxd, hargs[47:32]};
-                                hs     <= ({rxd, hargs[47:32]} == 0) ? H_CMD : H_TDATA;
+                                hs     <= ({rxd, hargs[47:32]} == 0) ? H_CMD :
+                                          (SD != 0 && hcmd == "K") ? H_KDATA : H_TDATA;
                             end
                             "Q": begin
                                 // base[3] (word address, 256-aligned) lg[1]: ring = 2^lg words
@@ -261,22 +316,28 @@ module host_if (
                         if (left == 1) hs <= H_CMD;
                     end
                 end
-                // 'T' payload: raw words, or base-3 bytes through the unpacker
-                H_TDATA: if (rxv) begin
+                // 'T' / 'K' payload: raw words, or base-3 bytes through the unpacker
+                H_TDATA, H_KDATA: if (pb_v) begin
                     if (tmode) begin
-                        tb_d <= rxd; tb_v <= 1'b1;
+                        tb_d <= pb_d; tb_v <= 1'b1;
                         left <= left - 1'b1;
-                        if (left == 1) hs <= H_CMD;
+                        if (left == 1) hs <= (hs == H_KDATA) ? H_KWAIT : H_CMD;
                     end else begin
-                        acc <= {rxd, acc[31:8]};
+                        acc <= {pb_d, acc[31:8]};
                         bi <= bi + 1'b1;
                         if (bi[1:0] == 2'd3) begin
-                            wf_d <= {rxd, acc[31:8]}; wf_v <= 1'b1;
+                            wf_d <= {pb_d, acc[31:8]}; wf_v <= 1'b1;
                             left <= left - 1'b1;
-                            if (left == 1) hs <= H_CMD;
+                            if (left == 1) hs <= (hs == H_KDATA) ? H_KWAIT : H_CMD;
                         end
                     end
                 end
+                // the card finishes its block and the stop command, then the message
+                H_KWAIT: if (sd_rd_done) begin
+                    k_msg <= (sd_crc_err != k_err0) ? 16'hFFFC : 16'hFFFD; k_msg_pend <= 1'b1; hs <= H_CMD;
+                end
+                // 'X': the response, 6 bytes LSB first
+                H_XWAIT: if (sd_cmd_done) begin rep <= {16'd0, sd_resp}; rep_n <= 5'd6; hs <= H_CMD; end
                 // instruction bytes, little endian: 4 lanes of 32 bits
                 H_DRAFT: if (rxv) begin
                     acc <= {rxd, acc[31:8]};

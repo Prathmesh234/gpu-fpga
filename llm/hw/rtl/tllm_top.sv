@@ -17,7 +17,9 @@
 //   'T' mode[1] n[3] payload     append n words to the ring (mode 0: 4n raw bytes,
 //                                mode 1: 16n/5 base-3 ternary bytes -> T2 words)
 //   'V' on[1]                    speculative mode on/off -> 'v'
-//   'D' n[1] tok[2n]             drafts for the next token-emitting run (n <= 7)
+//   'D' n[1] tok[2n]             drafts for the next token-emitting run (n <= 14)
+//   'F' 'X' 'J' 'K'                  microSD card (SD = 1): command frame, command, clock/width,
+//                                a segment from the card into the ring (host_if.sv, docs/microsd.md)
 //   'G' plen[2] ngen[2] tok[2*plen]   run; 16-bit messages back: token ids,
 //                                0x8000|k ring credits (k*4096 words consumed),
 //                                0xFFFE end of a run's tokens (speculative mode),
@@ -29,7 +31,8 @@ module tllm_top #(
     parameter integer BAUD    = 12_904_800,   // the BL616's real rate when asked for 12M (scripts/bringup/baudmeter.py)
     parameter integer RD_LAT  = 3,
     parameter integer CAP_NEG = 0,
-    parameter integer TX_GAP  = 1000
+    parameter integer TX_GAP  = 1000,
+    parameter integer SD      = 0       // 1: the microSD card reader (hw/rtl/io/sd_reader.sv)
 ) (
     input  wire        clk,
     input  wire        uart_rx_in,
@@ -44,7 +47,11 @@ module tllm_top #(
     output wire [3:0]  O_sdram_dqm,
     output wire [10:0] O_sdram_addr,
     output wire [1:0]  O_sdram_ba,
-    inout  wire [31:0] IO_sdram_dq
+    inout  wire [31:0] IO_sdram_dq,
+    // microSD slot, SD bus mode (only driven with SD = 1)
+    output wire        sd_clk,
+    inout  wire        sd_cmd,
+    input  wire [3:0]  sd_dat
 );
     localparam integer CLK_HZ = (PLL_MHZ == 67) ? 67_500_000 : PLL_MHZ * 1_000_000;
     wire sclk, lock, rst;
@@ -239,7 +246,27 @@ module tllm_top #(
         .aux_v(d_aux_v), .aux_q(d_aux_q), .aux_scale(d_aux_scale), .aux_idx(d_aux_idx),
         .aux_out_v(m_aux_out_v), .aux_out_y(m_aux_out_y), .aux_out_idx(m_aux_out_idx));
 
-    host_if u_host (
+    // ---- microSD card reader (SD = 1): host_if runs it, its bytes feed the ring
+    wire [7:0]  sdc_div, sdc_rlen, sdc_byte_d, sdc_crc_err;
+    wire        sdc_wide, sdc_cmd_go, sdc_rd_go, sdc_hold, sdc_stop, sdc_cmd_done, sdc_rd_done, sdc_byte_v;
+    wire [47:0] sdc_frame, sdc_resp;
+    generate if (SD != 0) begin : g_sd
+        wire cmd_o, cmd_oe;
+        assign sd_cmd = cmd_oe ? cmd_o : 1'bz;
+        sd_reader u_sd (
+            .clk(sclk), .rst(rst), .div(sdc_div), .wide(sdc_wide), .cmd_go(sdc_cmd_go), .rd_go(sdc_rd_go),
+            .cmd_frame(sdc_frame), .resp_len(sdc_rlen), .stop(sdc_stop), .hold(sdc_hold),
+            .resp(sdc_resp), .cmd_done(sdc_cmd_done), .rd_done(sdc_rd_done), .byte_d(sdc_byte_d),
+            .byte_v(sdc_byte_v), .crc_err(sdc_crc_err), .busy(),
+            .sd_clk(sd_clk), .sd_cmd_o(cmd_o), .sd_cmd_oe(cmd_oe), .sd_cmd_i(sd_cmd), .sd_dat_i(sd_dat));
+    end else begin : g_nosd
+        assign sd_clk = 1'b0;
+        assign sd_cmd = 1'bz;
+        assign sdc_resp = 48'd0; assign sdc_cmd_done = 1'b0; assign sdc_rd_done = 1'b0;
+        assign sdc_byte_d = 8'd0; assign sdc_byte_v = 1'b0; assign sdc_crc_err = 8'd0;
+    end endgenerate
+
+    host_if #(.SD(SD)) u_host (
         .clk(sclk), .rst(rst), .rxd(rxd), .rxv(rxv),
         .tx_d(txq_d), .tx_v(txq_v), .tx_room(txq_room),
         .running(running), .tok_valid(tok_valid), .tok_out(tok_out),
@@ -252,7 +279,11 @@ module tllm_top #(
         .ring_base(ring_base), .ring_lg(ring_lg), .ring_reset(ring_reset), .ring_written(ring_written),
         .sd_valid(h_sd_valid), .sd_ready(sd_ready && grant_h), .sd_we(h_sd_we), .sd_addr(h_sd_addr),
         .sd_len(h_sd_len), .sd_rvalid(sd_rvalid && rd_tag == T_HOST), .sd_rdata(sd_rdata),
-        .sd_wreq(sd_wreq && wr_tag == T_HOST), .sd_wdata(h_sd_wdata), .busy());
+        .sd_wreq(sd_wreq && wr_tag == T_HOST), .sd_wdata(h_sd_wdata), .busy(),
+        .sd_div(sdc_div), .sd_wide(sdc_wide), .sd_cmd_go(sdc_cmd_go), .sd_rd_go(sdc_rd_go),
+        .sd_frame(sdc_frame), .sd_rlen(sdc_rlen), .sd_stop(sdc_stop), .sd_hold(sdc_hold),
+        .sd_resp(sdc_resp), .sd_cmd_done(sdc_cmd_done), .sd_rd_done(sdc_rd_done),
+        .sd_byte_d(sdc_byte_d), .sd_byte_v(sdc_byte_v), .sd_crc_err(sdc_crc_err));
 
     // SDRAM command mux and write-data mux (by the tag of the write in progress)
     always @(*) begin

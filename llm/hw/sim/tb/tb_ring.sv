@@ -13,14 +13,30 @@
 //   fffffe <n>                          wait until n runs have ended (0xFFFE markers)
 //   fffffd <n> <c> / c bytes / n bytes  send a c-byte command (an 'R'), expect
 //                                       exactly these n raw reply bytes
+//   fffffb <n>                          wait until n raw reply bytes have arrived
+//                                       (a card command 'X' is answered)
+//   fffffc <n>                          wait until n card segments ('K') are in
+//                                       the ring (0xFFFD messages; -DSD_CARD:
+//                                       the chip has its card reader and a card
+//                                       model loaded from build/ring_t/card.hex)
 module tb;
   reg clk = 0; always #6.944 clk = ~clk;
   localparam integer BAUD = 8_000_000;
   localparam real BIT_NS = 1e9 / BAUD;
   reg rx = 1; wire tx; wire [5:0] led;
   wire sck, cke, cs, cas, ras, wen; wire [3:0] dqm; wire [10:0] a; wire [1:0] ba; wire [31:0] dq;
-  tllm_top #(.PLL_MHZ(72), .BAUD(BAUD), .RD_LAT(2), .TX_GAP(20)) dut (
+  wire sd_clk, sd_cmd; wire [3:0] sd_dat;
+`ifdef SD_CARD
+  localparam integer SD = 1;
+  pullup (sd_cmd); pullup (sd_dat[0]); pullup (sd_dat[1]); pullup (sd_dat[2]); pullup (sd_dat[3]);
+  sd_card_model #(.BYTES(1 << 20)) card (.clk(sd_clk), .cmd(sd_cmd), .dat(sd_dat));
+  initial $readmemh("build/ring_t/card.hex", card.mem);
+`else
+  localparam integer SD = 0;
+`endif
+  tllm_top #(.PLL_MHZ(72), .BAUD(BAUD), .RD_LAT(2), .TX_GAP(20), .SD(SD)) dut (
     .clk(clk), .uart_rx_in(rx), .uart_tx_out(tx), .led(led),
+    .sd_clk(sd_clk), .sd_cmd(sd_cmd), .sd_dat(sd_dat),
     .O_sdram_clk(sck), .O_sdram_cke(cke), .O_sdram_cs_n(cs), .O_sdram_cas_n(cas),
     .O_sdram_ras_n(ras), .O_sdram_wen_n(wen), .O_sdram_dqm(dqm), .O_sdram_addr(a),
     .O_sdram_ba(ba), .IO_sdram_dq(dq));
@@ -58,12 +74,15 @@ module tb;
 `endif
   integer ntok = 0, credit_k = 0, done_flag = 0, mi = `RAWB;   // raw reply bytes first ('q', and 'v' in spec tests)
   integer nmark = 0;            // runs ended (0xFFFE)
+  integer nkdone = 0, nkerr = 0; // card segments in the ring (0xFFFD), with CRC errors (0xFFFC)
   integer raw_mode = 0;         // an 'R' reply is arriving: raw bytes, not messages
   reg [15:0] toks [0:255];
   always @(nrb) begin
     while (!raw_mode && mi + 1 < nrb) begin
       if ({rb[mi+1], rb[mi]} == 16'hFFFF) done_flag = 1;
       else if ({rb[mi+1], rb[mi]} == 16'hFFFE) nmark = nmark + 1;   // end of a speculative run
+      else if ({rb[mi+1], rb[mi]} == 16'hFFFD) nkdone = nkdone + 1;
+      else if ({rb[mi+1], rb[mi]} == 16'hFFFC) begin nkdone = nkdone + 1; nkerr = nkerr + 1; end
       else if (rb[mi+1][7]) credit_k = {rb[mi+1][5:0], rb[mi]};
       else begin toks[ntok] = {rb[mi+1], rb[mi]}; ntok = ntok + 1;
                  $display("[%0t] token %0d = %0d", $time, ntok, {rb[mi+1], rb[mi]}); $fflush; end
@@ -90,6 +109,15 @@ module tb;
       if (nwords == 24'hffffff) begin
         // host waits for the chip's tokens before choosing the next drafts
         wait (ntok >= len);
+        continue;
+      end
+      if (nwords == 24'hfffffb) begin
+        wait (nrb >= len);
+        continue;
+      end
+      if (nwords == 24'hfffffc) begin
+        // the host waits until the chip has read the card segment (it sends nothing meanwhile)
+        wait (nkdone >= len);
         continue;
       end
       if (nwords == 24'hfffffe) begin
@@ -132,6 +160,10 @@ module tb;
     end
     $display("%0d tokens, %0d errors, last credit %0d, sdram model errs %0d; %0d reads, %0d wrong bytes",
              ntok, err, credit_k, mem.errors, nreads, rd_err);
+`ifdef SD_CARD
+    $display("%0d card segments, %0d with CRC errors, card protocol errors %0d", nkdone, nkerr, card.errors);
+    if (nkerr != 0 || card.errors != 0) err = err + 1;
+`endif
     if (err == 0 && ntok >= ngen && mem.errors == 0 && rd_err == 0) $display("PASS"); else $display("FAIL");
     $finish;
   end

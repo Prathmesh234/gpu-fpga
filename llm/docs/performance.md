@@ -42,7 +42,7 @@ would not help the 3B at all.
 | link at the bridge's real 12.9 Mbaud | done | 1.65x (890 -> 549 s per pass) |
 | fewer bits per weight | measured, not worth it | an entropy coder would save at most 2.1% (docs/ablations/weight_entropy.md) |
 | classifier format | done | the best accuracy for +0.9% bytes (docs/ablations/classifier.md) |
-| **a faster weight store: microSD** | open, needs a card in the board's empty slot | SD 4-bit mode ~20 MB/s: ~15x the link, ~35 s per 3B pass |
+| **a faster weight store: microSD** | reader built and verified in simulation (docs/microsd.md); needs a card in the board's empty slot | SD 4-bit mode up to ~20 MB/s: 10-15x the link, ~35-55 s per 3B pass |
 | a second channel over the bridge's JTAG interface | measured, not tried | the bridge runs JTAG at 6 MHz at most (0.75 MB/s raw; a bitstream load moves 0.33 MB/s); user logic could only receive it with `gowin_pack --jtag_as_gpio`, which leaves the FPGA unprogrammable until power-off - at best ~1.5x the link, and needs someone at the board to recover |
 | kmax 16 | not worth it yet | ~10% more tokens per pass at the measured acceptance |
 | longer context than 32 | **done** (docs/long_context.md): the 3B 60/60 tokens bit-exact to position 66 at 123 s/token | the KV cache in the Mac's RAM: ~3.2 s of readback per final position over the 54 KB/s return path, plus 0.18 MB of past K/V per past position per pass (+2.5% at position 100, +6% at 250) |

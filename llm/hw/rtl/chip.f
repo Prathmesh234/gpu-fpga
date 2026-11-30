@@ -15,3 +15,4 @@ hw/rtl/memory/fifo_fwft.sv
 hw/rtl/io/host_if.sv
 hw/rtl/io/uart_fast.sv
 hw/rtl/board/pll.sv
+hw/rtl/io/sd_reader.sv

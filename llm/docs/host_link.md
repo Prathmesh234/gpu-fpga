@@ -51,6 +51,7 @@ including while the chip runs (weights and drafts arrive during generation).
 | `D` | n[1] tokens[2n] | drafts (n <= 7) for the next token-emitting run |
 | `G` | plen[2] ngen[2] tokens[2 plen] | start: the prompt, then generate ngen tokens |
 | `S` | | reply 16 bytes of cycle counters: total, (0), MXU, (0) |
+| `F` `X` `J` `K` | | microSD card, chips built with `SD = 1` (docs/microsd.md): a command frame, send it (reply: the response), clock / data lines, a ring segment read from the card |
 
 ## Messages (FPGA -> host)
 
@@ -61,6 +62,7 @@ including while the chip runs (weights and drafts arrive during generation).
 | 0x0000 .. 0x7FFF | a generated token id |
 | 0x8000 \| k | ring credit: the chip has consumed k * 4096 ring words (k mod 2^14) |
 | 0xFFFE | end of one run's tokens (speculative mode; with `V 3` also the end of every prefill run) |
+| 0xFFFD / 0xFFFC | a card segment (`K`) is in the ring / ... with a CRC error (`SD = 1`) |
 | 0xFFFF | end of generation |
 
 Command replies (`e`, `q`, `v`, checksums, stats, `R` data) are raw bytes;

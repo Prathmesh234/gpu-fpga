@@ -26,7 +26,7 @@ SIM       := build/sim
 # The streamed-model tests share build/ring_t/, so tests never run in parallel.
 .NOTPARALLEL:
 .PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system bitstream-fast flash-fast \
-        sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd \
+        sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd sim-sd sim-card \
         sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv \
         isa dsp-check bitstream flash board-test board-soak qualify
 
@@ -38,8 +38,8 @@ help:
 test: test-python test-rtl
 test-quick: test-python rtl-units
 test-rtl: rtl-units rtl-system
-rtl-units: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-baudmeter sim-hostrd sim-fp32 sim-vpu
-rtl-system: sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv
+rtl-units: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-baudmeter sim-hostrd sim-sd sim-fp32 sim-vpu
+rtl-system: sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv sim-card
 
 test-python:
 	$(PY) -m pytest -q
@@ -112,6 +112,13 @@ sim-spec-split:                   # ... with the int8/int4 split classifier
 sim-spec-wide:                    # batches of up to 12 positions, drafts 9 right + 1 wrong
 	$(PY) hw/sim/vectors/gen_spec_test.py 16 --kmax 12 --right 9
 	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=200000 -DRING_LG=13 -DRAWB=2,spec_wide)
+
+sim-card:                         # weights from the microSD card model ('F' + 'K'); card set up via 'J' / 'X'
+	$(PY) hw/sim/vectors/gen_card_test.py 3
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM) hw/sim/models/sd_card_model.sv,-DTIMEOUT_US=400000 -DRING_LG=13 -DRAWB=81 -DSD_CARD,card)
+
+sim-sd:                           # the card reader against the card model: setup, 1/4-bit reads, hold, CRC errors
+	$(call rtl_test,tb_sd,hw/rtl/io/sd_reader.sv hw/sim/models/sd_card_model.sv,,sd)
 
 sim-hostkv:                       # long-context mode: host-held KV, a program per run, reads checked
 	$(PY) hw/sim/vectors/gen_hostkv_test.py 10

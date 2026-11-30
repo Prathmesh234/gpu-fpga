@@ -35,6 +35,8 @@ is how a placement-dependent board fault was ruled out as an RTL bug
 | `sim-spec` | `tb/tb_ring.sv` | `vectors/gen_spec_test.py` | speculative verification: drafts 2 right + 1 wrong, incl. the prompt-finishing run |
 | `sim-spec-split` | `tb/tb_ring.sv` | `gen_spec_test.py --split 16` | the same with the int8/int4 split classifier |
 | `sim-spec-wide` | `tb/tb_ring.sv` | `gen_spec_test.py 16 --kmax 12 --right 9` | batches of up to 12 positions (the 16-entry per-position state): 16 tokens in 2 runs, 7 and 9 drafts accepted |
+| `sim-sd` | `tb/tb_sd.sv` | (in the testbench) | the microSD reader against `models/sd_card_model.sv`: setup, 1/4-bit reads, clock stop, a CRC error caught |
+| `sim-card` | `tb/tb_ring.sv` (`-DSD_CARD`) | `vectors/gen_card_test.py` | the whole chip with the card model: every constant segment read from the card (`F` + `K`), tokens bit-exact |
 | `sim-hostkv` | `tb/tb_ring.sv` | `vectors/gen_hostkv_test.py` | long-context mode: `V 3`, a program per run (`I`), 18 K/V readbacks (`R`) checked byte for byte, past K/V streamed per head, drafts 2 right + 1 wrong |
 
 Layout:
@@ -42,7 +44,7 @@ Layout:
 | folder | contents |
 |--------|----------|
 | `tb/` | testbenches |
-| `models/` | behavioural models: SDRAM (`sdram_model.sv`, tAC 5.4 ns), fp32 behavioural units and VPU used in early bring-up |
+| `models/` | behavioural models: SDRAM (`sdram_model.sv`, tAC 5.4 ns), a microSD card in SD bus mode (`sd_card_model.sv`), fp32 behavioural units and VPU used in early bring-up |
 | `vectors/` | Python generators of test vectors (they compile real programs with `tllm` and record the simulator's expected output) |
 | `tools/` | trace diffing when a full-chip test fails: `ring_trace_ref.py` writes the simulator's per-instruction checksums, `diff_trace.py` decodes the program |
 
