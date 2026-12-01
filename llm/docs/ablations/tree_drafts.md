@@ -18,6 +18,20 @@ sharpened (temperature 0.5) the tree keeps the chain's depth where drafting
 works - **10 passes, as the chain** - and still needs **7 instead of 10** on
 the story: 17 passes for both texts instead of 20, 30% fewer where drafts
 fail. The draft model does the same work as for a chain (one step per node).
+On the chip only trees laid out with slot = depth (mod 8) keep the output
+exactly plain decoding's (the VPU's 8 interleaved partial sums, see
+Implementation); in that layout a node at depth d sits in slot d or d + 8,
+so an alternative at depth d takes the slot the chain would use for depth
+d + 8, and it costs one of those passes: **8 instead of 10** on the story, still 10 on the factual
+text.
+
+## On the board
+
+The 3B, "Once upon a time", 25 tokens, `--kmax 15 --seq 256 --hostkv --tree`
+(BitNet-xl, aligned trees, the 54 MHz chip): **8 passes, 4446 s = 178
+s/token**, tokens per pass 5, 3, 3, 3, 1, 5, 2, 3 - exactly the replay's -
+and the same 25 tokens as the chain-drafted run (11 passes, 242 s/token), as
+bit-exactness requires.
 
 ## Method
 
@@ -32,12 +46,18 @@ pass counts exactly (10 for the factual text at kmax 12).
 
 ## Results (BitNet-xl drafts, weight passes; tokens per pass in brackets)
 
-| text | kmax | chain | tree, top-4 children | tree, sharpened (temp 0.5) | chain + 3 second choices as leaves |
-|------|------|-------|----------------------|----------------------------|------------------------------------|
-| factual, 60 tokens | 12 | 10 [2, 10, 4, 4, 4, 12, 1, 3, 12, 8] | 12 [3, 3, 6, 4, 4, 4, 3, 4, 5, 4, 10, 10] | | |
-| factual, 60 tokens | 15 | 10 [2, 10, 4, 4, 4, 12, 1, 3, 15, 5] | 12 [4, 5, 3, 4, 4, 4, 3, 5, 5, 4, 11, 8] | **10** [6, 6, 4, 5, 3, 4, 9, 3, 15, 5] | 10 [3, 9, 4, 4, 4, 2, 10, 4, 12, 8] |
-| story, 25 tokens | 12 | 10 [5, 1, 2, 3, 3, 1, 5, 1, 1, 3] | 8 [4, 3, 4, 3, 3, 3, 2, 3] | | |
-| story, 25 tokens | 15 | 10 [5, 1, 2, 3, 3, 1, 5, 1, 1, 3] | **7** [5, 4, 4, 2, 5, 3, 2] | **7** [5, 6, 3, 3, 3, 2, 3] | 8 [5, 2, 2, 2, 4, 5, 2, 3] |
+| text | kmax | chain | tree, top-4 children | tree, sharpened (temp 0.5) | the same, aligned (bit-exact) | chain + 3 second choices as leaves |
+|------|------|-------|----------------------|----------------------------|-------------------------------|------------------------------------|
+| factual, 60 tokens | 12 | 10 [2, 10, 4, 4, 4, 12, 1, 3, 12, 8] | 12 [3, 3, 6, 4, 4, 4, 3, 4, 5, 4, 10, 10] | | | |
+| factual, 60 tokens | 15 | 10 [2, 10, 4, 4, 4, 12, 1, 3, 15, 5] | 12 [4, 5, 3, 4, 4, 4, 3, 5, 5, 4, 11, 8] | **10** [6, 6, 4, 5, 3, 4, 9, 3, 15, 5] | **10** [2, 10, 4, 7, 1, 9, 4, 3, 15, 5] | 10 [3, 9, 4, 4, 4, 2, 10, 4, 12, 8] |
+| story, 25 tokens | 12 | 10 [5, 1, 2, 3, 3, 1, 5, 1, 1, 3] | 8 [4, 3, 4, 3, 3, 3, 2, 3] | | | |
+| story, 25 tokens | 15 | 10 [5, 1, 2, 3, 3, 1, 5, 1, 1, 3] | **7** [5, 4, 4, 2, 5, 3, 2] | **7** [5, 6, 3, 3, 3, 2, 3] | **8** [5, 3, 3, 3, 1, 5, 2, 3] | 8 [5, 2, 2, 2, 4, 5, 2, 3] |
+
+The aligned tree (depth d in slot d or d + 8, so the chip's output stays
+exactly plain decoding's; a chain still uses all 14 slots, an alternative
+at depth d costs the chain its slot d + 8) gives up one pass on the
+story against the unconstrained tree: 18 passes for both texts instead of
+the chain's 20 and the free tree's 17.
 
 - The chain's passes that yield a single token (the first draft wrong: four
   of ten on the story) are what a tree fixes - its smallest pass yields 2.
@@ -58,7 +78,7 @@ reports every slot's prediction and takes each run's position from the host,
 which walks the tree. The chip equals the simulator for every tree (`make
 sim-tree`, the board); it equals *plain decoding* bit for bit only for trees
 laid out with slot = depth (mod 8), because the VPU sums in 8 interleaved
-partial sums - one alternative per depth beside the main chain at kmax 15
+partial sums - depth d in slot d or d + 8, at most two nodes per depth
 (`tllm.host.tree.aligned_layout`). What that constraint costs in passes is
 measured below.
 

@@ -81,9 +81,11 @@ mode already compiles a program per run, so the tree costs little hardware:
   first board run of an unaligned tree matched every token but differed from
   plain decoding in one K scale by 1 ulp - exactly what the reference
   simulator computes for that tree. So the host lays trees out with slot =
-  depth (mod 8): depth d in slot d (the main chain) or d + 8 (one
-  alternative per depth, any parent one level up), placeholders in unused
-  slots (`tllm.host.tree.aligned_layout`, `grow(align=8)`). Then every token
+  depth (mod 8): depth d in slot d (the main chain, which can still use all
+  14 slots) or in slot d + 8 (a second node at that depth, any parent one
+  level up - it takes the slot the chain would use for depth d + 8), and
+  placeholders in unused slots (`tllm.host.tree.aligned_layout`,
+  `grow(align=8)`). Then every token
   and K/V word is plain decoding's, in the reference simulator
   (`tests/test_tree.py`) and on the board (`hostkv_smoke.py tree`).
 - **The host decides.** In tree mode (`V 7`) the chip does not compare drafts:
@@ -125,6 +127,7 @@ K/V between runs (docs/long_context.md).
 | BitNet-large, kmax 4 | prompt lookup | 11 tokens in 9 passes instead of 12 |
 | BitNet 3B, kmax 8, "The capital of France is" | BitNet-xl | **20 tokens in 5 passes, 137 s/token**, 20/20 = reference |
 | BitNet 3B, kmax 8, "Once upon a time" | BitNet-xl | 25 tokens in 11 passes (2.3 per pass, 242 s/token) |
+| BitNet 3B, kmax 15, "Once upon a time", K/V on the host | BitNet-xl, a tree (aligned) | **the same 25 tokens in 8 passes (3.1 per pass), 178 s/token** |
 
 Story text has more free choices (adjectives, names) where the draft model
 guesses differently from the 3B; factual text drafts better. Pass-by-pass

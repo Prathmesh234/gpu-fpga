@@ -4,7 +4,8 @@ TLLM is an LLM inference chip, designed from scratch in SystemVerilog, for the
 Sipeed Tang Nano 20K (Gowin GW2AR-18C: 20k LUTs, 46 block RAMs, 8 MB SDRAM).
 It runs **BitNet b1.58 3B** - 3.3 billion parameters - bit-exact against its
 reference model, at **84 s per token** on this 60-token answer (9 weight
-passes; a story, where drafts are guessed less often, takes ~240 s per token):
+passes; a story, where drafts are guessed less often, takes 178 s per token
+with a tree of drafts):
 
 > The capital of France is **Paris. It is the largest city in France and the
 > second largest city in Europe. It is the capital of the country and the
@@ -38,7 +39,10 @@ tokens/s, stories15M at 32 tokens/s (on the 72 MHz chip).
   pass, and in generation a small model on the Mac (BitNet-xl, helped by
   prompt lookup where the two agree) drafts up to 14 tokens that the chip
   verifies together, keeping the ones its own 3B agrees with - the output is
-  exactly greedy decoding (docs/speculative.md).
+  exactly greedy decoding (docs/speculative.md). The drafts can be a *tree*:
+  where the draft model is unsure, its second choice gets a slot too, and the
+  chip reports every slot's prediction so the Mac keeps the longest confirmed
+  path - laid out so the arithmetic stays bit-exact.
 - **Everything is verified against a bit-exact simulator.** `tllm/iss/`
   models the chip instruction by instruction; RTL simulation and the board must
   reproduce its tokens exactly (docs/verification.md).

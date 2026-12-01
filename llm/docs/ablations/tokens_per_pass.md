@@ -151,3 +151,23 @@ the previous pass's readback ran inside it and the stream never waited:
 Reading back up to 12 positions costs up to 39 s (7% of a pass) - the
 host-held cache's price for big batches.
 
+## BitNet 3B, the story with a tree of drafts
+
+`scripts/run_streamed.py 3B "Once upon a time" 25 --kmax 15 --seq 256 --chunk 576
+--ochunk 800 --draft xl --cls gptq-mse --cls-split 4096 --hostkv --tree` (the 54
+MHz chip with tree mode): each pass verifies the current token and a 14-node
+tree, laid out so the output stays plain decoding's (docs/speculative.md).
+
+| pass | positions | chip confirmed | seconds |
+|------|-----------|----------------|---------|
+| 1 | 0-14 | 5 (the prompt's 5 slots + a 10-node tree) | 551 |
+| 2 | 9-23 | 3 | 555 |
+| 3 | 12-26 | 3 | 556 |
+| 4 | 15-29 | 3 | 556 |
+| 5 | 18-32 | 1 | 557 |
+| 6 | 19-33 | 5 | 557 |
+| 7 | 24-38 | 2 | 557 |
+| 8 | 26-40 | 3 | 557 |
+
+25 tokens in 8 passes (3.1 per pass) instead of 11 with a chain: 4446 s, 178
+s/token, the same tokens.
