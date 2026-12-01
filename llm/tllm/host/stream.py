@@ -150,10 +150,16 @@ class DraftModel:
     """A small model on the host proposing drafts (it only guesses: the
     FPGA's model decides every token). Kept in sync with the accepted text;
     its KV cache is position-indexed, so a rejected draft is simply
-    overwritten next time."""
-    def __init__(self, which, max_len):
+    overwritten next time.
+
+    fast: keep the ternary weights as float32 instead of int8, so no matmul
+    converts them first - the same drafts 2-4x sooner (BitNet-xl: ~0.25-0.5 s
+    instead of 1.0 s per token) for ~3.6 GB more RAM. Off by default: next to
+    the 3B's compiled stream it needs 12.5 GB at its peak, and on a 16 GB Mac
+    the swapping costs far more than drafting does."""
+    def __init__(self, which, max_len, fast=False):
         from tllm.models import bitnet
-        self.m = bitnet.Bitnet(which)
+        self.m = bitnet.Bitnet(which, compact=not fast)
         self.cache = self.m.new_cache(max_len)
         self.seq = []
 
