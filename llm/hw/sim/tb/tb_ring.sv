@@ -217,6 +217,17 @@ module tb;
     dump_state;
     $finish; end
   task dump_state; begin
+    $display("  units: mxu busy %0d, dma st %0d; ctrl unit %0d K %0d batch %0d L %0d H %0d; tree %0d run_pos %0d",
+      dut.u_mxu.busy, dut.u_dma.st, dut.u_ctrl.unit, dut.u_ctrl.K, dut.u_ctrl.batch, dut.u_ctrl.L, dut.u_ctrl.H,
+      dut.u_host.tree_en, dut.u_host.run_pos);
+    $display("  sdram: ctrl st %0d cap_left %0d; dma sd_valid %0d; host valid %0d, unit valid %0d, grant h %0d u %0d, last_host %0d",
+      dut.u_sd.st, dut.u_sd.cap_left, dut.u_dma.sd_valid, dut.h_sd_valid, dut.u_valid, dut.grant_h, dut.grant_u, dut.last_host);
+    $display("  dma: a %0d ra %0d left %0d lb %0d burst_left %0d sd_len %0d sd_addr %0d rg %0d; sdram last cmd: r_addr %0d r_len %0d r_we %0d r_tag %0d cap_wait %0d cap_tag %0d",
+      dut.u_dma.a, dut.u_dma.ra, dut.u_dma.left, dut.u_dma.lb, dut.u_dma.burst_left, dut.u_dma.sd_len, dut.u_dma.sd_addr,
+      dut.u_dma.rg, dut.u_sd.r_addr, dut.u_sd.r_len, dut.u_sd.r_we, dut.u_sd.r_tag, dut.u_sd.cap_wait, dut.u_sd.cap_tag);
+    $display("  imem[%0d] = %08x %08x %08x %08x; imem[0] = %08x %08x %08x %08x",
+      dut.u_ctrl.pc, dut.imem3[dut.u_ctrl.pc], dut.imem2[dut.u_ctrl.pc], dut.imem1[dut.u_ctrl.pc], dut.imem0[dut.u_ctrl.pc],
+      dut.imem3[0], dut.imem2[0], dut.imem1[0], dut.imem0[0]);
     $display("  host_if: hs %0d w_left %0d w_reserved %0d wf_cnt %0d w_issued %0d sd_valid %0d tmode %0d left %0d",
       dut.u_host.hs, dut.u_host.w_left, dut.u_host.w_reserved, dut.u_host.wf_cnt, dut.u_host.w_issued,
       dut.u_host.sd_valid, dut.u_host.tmode, dut.u_host.left);

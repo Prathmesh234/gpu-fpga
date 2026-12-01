@@ -53,9 +53,13 @@ def t2_matrix(q):
 
 class BitnetProgram:
     def __init__(self, model, max_seq=64, chunk=512, cls_fmt=isa.FMT_I4, kmax=1, o_chunk=None, lm_chunk=None,
-                 cls_quant="absmax", cls_split=0, host_kv=False):
+                 cls_quant="absmax", cls_split=0, host_kv=False, tree=False):
         """host_kv: long-context mode (docs/long_context.md) - the KV cache lives
-        in the host's RAM; max_seq is then only the RoPE table's length."""
+        in the host's RAM; max_seq is then only the RoPE table's length.
+        tree (host_kv only): each run verifies a tree of drafts
+        (docs/speculative.md) - every batch slot takes its RoPE row and an
+        attention mask over the batch from a per-run tree table the host
+        writes before the run (tree_rows)."""
         cfg = model.cfg
         assert 1 <= kmax <= 15, "the chip keeps per-position state for at most 15 positions (4-bit K)"
         self.model, self.cfg = model, cfg
@@ -96,9 +100,20 @@ class BitnetProgram:
         rope[:, hd + 0::2] = -s_
         rope[:, hd + 1::2] = s_
         self.rope_base = put(rope.reshape(-1).view(np.uint32))
+        self.rope_rows = rope
         k_row = hd // 4 + 1
         self.k_row = k_row
         self.host_kv = host_kv
+        self.tree = tree
+        if tree:
+            assert host_kv, "tree verification needs long-context mode (a program per run)"
+            # 16 rows of [RoPE row][16-entry attention mask], one per batch slot;
+            # a run at P reads row K at TT - P*TW + (P+K)*TW (pos-stride
+            # addressing), so TT must not be below S*TW
+            self.TW = 2 * hd + 16
+            if sd.top < S * self.TW:
+                sd.take(S * self.TW - sd.top)
+            self.tt_base = sd.take(16 * self.TW)
         if host_kv:
             # no KV cache on the board: one working block, refilled for each
             # (layer, head) from the stream (sized here for the longest run)
@@ -201,6 +216,32 @@ class BitnetProgram:
         vt = n * self.k_row
         vs = vt + self.hd * Rv
         return Rv, vt, vs, vs + n
+
+    def tree_rows(self, pos, parents):
+        """The tree table for a run whose batch starts at pos: (SDRAM word
+        address, words) the host writes before the run. parents[k] = the batch
+        slot that slot k extends (-1 for slot 0; slot k - 1 throughout a chain):
+        slot k gets the RoPE row of position pos + depth(k) and a mask that
+        lets it attend to itself and its ancestors only (-1e9 elsewhere, which
+        the VPU's exp turns into exactly 0)."""
+        n = len(parents)
+        assert self.tree and 1 <= n <= 16
+        depth = [0] * n
+        out = np.zeros((16, self.TW), np.float32)
+        for k in range(n):
+            p = parents[k]
+            assert (k == 0 and p == -1) or 0 <= p < k, f"slot {k}: parent {p}"
+            depth[k] = 0 if p < 0 else depth[p] + 1
+            assert pos + depth[k] < self.S, "the tree reaches past the RoPE table"
+            out[k, :2 * self.hd] = self.rope_rows[pos + depth[k]]
+            mask = np.full(16, -1e9, np.float32)
+            a = k
+            while a >= 0:
+                mask[a] = 0.0
+                a = parents[a]
+            mask[n:] = 0.0
+            out[k, 2 * self.hd:] = mask
+        return self.tt_base, out[:n].reshape(-1).view(np.uint32)
 
     def program_for(self, pos):
         """The program for a run whose batch starts at pos: in host-KV mode the
@@ -483,6 +524,7 @@ class BitnetProgram:
         RC = sp.take(2 * hd)
         RS = RC + hd
         hk = self.host_kv
+        MS = sp.take(16) if self.tree else None        # tree mode: this slot's attention mask
         if hk and 2 * S <= D:
             ATT, VSB = X, X + S        # X is dead during the head loop (reloaded from the slot after it)
         else:
@@ -607,7 +649,11 @@ class BitnetProgram:
                     slot_load(SH, OUT, D)
                     quant(OUT, D, X0)
                     scal("SADD", 4, 0, r=8)
-                    E(isa.OP_DMA, mode=isa.DMA_LOAD, base=self.rope_base, pstride=2 * hd, local=RC, n=2 * hd)
+                    if self.tree:   # the slot's RoPE row: its tree depth, from the tree table
+                        E(isa.OP_DMA, mode=isa.DMA_LOAD, base=self.tt_base - run_pos * self.TW,
+                          pstride=self.TW, local=RC, n=2 * hd)
+                    else:
+                        E(isa.OP_DMA, mode=isa.DMA_LOAD, base=self.rope_base, pstride=2 * hd, local=RC, n=2 * hd)
                     for i, dst in ((0, QH), (1, KH), (2, VH)):
                         vec("SUM", 0, CONST + i, 1, r=7)
                         ring_mxu(hd, D // 16, dst, scale=8)
@@ -631,6 +677,10 @@ class BitnetProgram:
                     quant(QH, hd, XQ, qscale=14)
                     E(isa.OP_MXU, base=KB, base_kv=KV1, rows=1, rfp=1, rwords=hd // 4,
                       fmt=isa.FMT_I8, hdr=1, scale=4, xbase=XQ // 16, out=ATT)
+                    if self.tree:   # mask the batch slots that are not this slot's ancestors
+                        E(isa.OP_DMA, mode=isa.DMA_LOAD, base=self.tt_base + 2 * hd - run_pos * self.TW,
+                          pstride=self.TW, local=MS, n=16)
+                        vec("ADD", ATT + run_pos, ATT + run_pos, min(16, S - run_pos), b=MS)
                     vec("MAX", 0, ATT, 1, nfp=1, r=5)
                     vec("EXPS", ATT, ATT, 1, nfp=1, s=5)
                     vec("SUM", 0, ATT, 1, nfp=1, r=6)

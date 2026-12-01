@@ -9,8 +9,12 @@ layer). The tokens must equal plain decoding with the on-board KV cache in the
 bit-exact simulator, and every K/V word read back must equal the simulator's
 (on a mismatch the first differing position, layer, head and word are printed).
 
-  .venv/bin/python scripts/board/hostkv_smoke.py [half|none|both] [--repeat N] [--sync]
-     half: drafts of 2 right tokens + 1 wrong one; none: no drafts
+  .venv/bin/python scripts/board/hostkv_smoke.py [half|none|tree|both|all] [--repeat N] [--sync]
+     half: drafts of 2 right tokens + 1 wrong one; none: no drafts; tree: tree
+     verification ('V 7', docs/speculative.md), batches of 12: a wrong chain
+     in slots 1-3 and the right path in slots 9-11 beside it (aligned so that
+     the K/V must equal plain decoding's bit for bit, tllm.host.tree); both:
+     half and none; all: the three
      --repeat N: N board runs against one reference - a soak test. A marginal
      timing path that nextpnr does not report (multiplier paths are untimed)
      shows up here as occasional mismatches; `make board-soak` runs 10.
@@ -36,11 +40,12 @@ from tllm.host.stream import Board, StreamPlan, run_hostkv  # noqa: E402
 from tllm.iss.vpu import VpuRef  # noqa: E402
 
 S, KMAX = 64, 4
+TREE_KMAX = 12                                      # tree mode: alternative slots start at 9
 PROMPT = [1, 7, 20, 5, 9, 33, 2, 41, 17, 8, 3]      # two prefill runs, then the run that ends the prompt
 
 
-def build(model, **kw):
-    prog = BitnetProgram(model, max_seq=S, chunk=64, kmax=KMAX, o_chunk=32, lm_chunk=20, **kw)
+def build(model, kmax=KMAX, **kw):
+    prog = BitnetProgram(model, max_seq=S, chunk=64, kmax=kmax, o_chunk=32, lm_chunk=20, **kw)
     w = np.random.default_rng(99).normal(0, 1, size=(model.cfg.vocab_size, model.cfg.hidden)).astype(np.float32)
     q, sc = quant_rows(w, prog.cls_fmt)
     prog.cls_words, _ = pack_rows(q, prog.cls_fmt, sc)
@@ -57,7 +62,7 @@ def board_run(model, mode, truth, sim, overlap=True):
         def __init__(self, p):
             super().__init__(p)
             stores.append(self)
-    prog = build(model, host_kv=True)
+    prog = build(model, host_kv=True, tree=True, kmax=TREE_KMAX) if mode == "tree" else build(model, host_kv=True)
     plan = StreamPlan(prog)
     b = Board()
     rb = RBoard.__new__(RBoard)                     # reuse its upload
@@ -67,18 +72,29 @@ def board_run(model, mode, truth, sim, overlap=True):
     b.load_program(prog.program_for(0))
     b.p.write(b"Q" + struct.pack("<I", prog.ring_base)[:3] + bytes([prog.ring_log2]))
     assert b.p.read_exact(1, 1.0) == b"q"
-    b.p.write(b"V\x03")
+    b.p.write(b"V\x07" if mode == "tree" else b"V\x03")
     assert b.p.read_exact(1, 1.0) == b"v"
     b.start_reader()
     ngen = S - len(PROMPT)
-    b.p.write(b"G" + struct.pack("<HH", len(PROMPT), ngen) + struct.pack(f"<{len(PROMPT)}H", *PROMPT))
+    b.p.write(b"G" + struct.pack("<HH", len(PROMPT), 0xFFFF if mode == "tree" else ngen)   # tree: the host stops
+              + struct.pack(f"<{len(PROMPT)}H", *PROMPT))
 
     runs = []
     propose = (lambda seq, k: (truth[len(seq):len(seq) + 2] + [0])[:k]) if mode == "half" else None
+
+    def tree(seq, k):
+        """A wrong chain and the right path beside it, aligned (slots 9-11)."""
+        from tllm.host.tree import aligned_layout
+        nxt = truth[len(seq):] + [0, 0, 0]
+        wrong = [(t + 17) % model.cfg.vocab_size for t in nxt]
+        nodes = [(wrong[0], -1), (wrong[1], 0), (wrong[2], 1), (nxt[0], -1), (nxt[1], 3), (nxt[2], 4)]
+        out = aligned_layout(nodes, k)
+        return out if out is not None else [(nxt[0], -1)][:k]
     saved, kvstore.KVStore = kvstore.KVStore, Recording
     t0 = time.time()
     try:
-        out = run_hostkv(b, prog, plan, PROMPT, ngen, propose=propose, on_run=runs.append, overlap=overlap)
+        out = run_hostkv(b, prog, plan, PROMPT, ngen, propose=propose, on_run=runs.append, overlap=overlap,
+                         tree=tree if mode == "tree" else None)
     finally:
         kvstore.KVStore = saved
         b.close()
@@ -108,7 +124,7 @@ def board_run(model, mode, truth, sim, overlap=True):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("mode", nargs="?", default="half", choices=["half", "none", "both"])
+    ap.add_argument("mode", nargs="?", default="half", choices=["half", "none", "tree", "both", "all"])
     ap.add_argument("--repeat", type=int, default=1, help="board runs (a soak test: rare faults show up)")
     ap.add_argument("--sync", action="store_true", help="read back between runs ('R') instead of during them")
     a = ap.parse_args()
@@ -118,7 +134,7 @@ def main():
     ref = build(model, host_kv=True)
     sim = kvstore.SimHost(ref)                       # the simulator's K/V, for the comparison
     machine(ref, VpuRef()).run(PROMPT, ngen, host=sim)
-    modes = ["half", "none"] if a.mode == "both" else [a.mode]
+    modes = {"both": ["half", "none"], "all": ["half", "none", "tree"]}.get(a.mode, [a.mode])
     fails = 0
     for i in range(a.repeat):
         for mode in modes:

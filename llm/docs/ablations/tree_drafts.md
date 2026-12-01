@@ -48,13 +48,19 @@ pass counts exactly (10 for the factual text at kmax 12).
 - Prompt lookup (`with_lookup`) saves the chain one more pass on the factual
   text (9); in a tree it would be one more branch.
 
-## What the chip would need
+## Implementation
 
-Each run already has its own program (long-context mode), so a tree costs
-little hardware: the slots' RoPE rows from a per-run table, the tree's
-attention mask as one VPU add per (slot, head) before the softmax, and a
-mode in which the chip reports every slot's argmax and takes each run's
-start position from the host, which then walks the tree.
+Built (docs/speculative.md, "Tree verification"): each run already has its
+own program in long-context mode, so the slots' RoPE rows come from a per-run
+tree table the host writes, the tree's attention mask is one DMA and one VPU
+add per (slot, head) before the softmax, and in tree mode (`V 7`) the chip
+reports every slot's prediction and takes each run's position from the host,
+which walks the tree. The chip equals the simulator for every tree (`make
+sim-tree`, the board); it equals *plain decoding* bit for bit only for trees
+laid out with slot = depth (mod 8), because the VPU sums in 8 interleaved
+partial sums - one alternative per depth beside the main chain at kmax 15
+(`tllm.host.tree.aligned_layout`). What that constraint costs in passes is
+measured below.
 
 ## Reproduce
 

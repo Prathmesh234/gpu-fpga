@@ -4,7 +4,7 @@
     .venv/bin/python scripts/run_streamed.py <large|xl|3B> "<prompt>" [ngen]
         [--kmax K] [--seq N] [--chunk C] [--ochunk O] [--lmchunk L]
         [--spec | --draft <large|xl> [--lookup]] [--cls absmax|mse|gptq-mse] [--cls-split N] [--hostkv]
-        [--card [--card-narrow]] [--dry]
+        [--tree [--temp T]] [--card [--card-narrow]] [--dry]
 
   --kmax K       positions per weight pass (1-15): the prompt is prefilled K at
                  a time; with drafts, the current token + K-1 drafts
@@ -20,6 +20,11 @@
   --hostkv       long-context mode: the KV cache in the Mac's RAM, read back
                  during the next run and streamed with the weights (docs/long_context.md;
                  needs kmax > 1 and a bitstream with 'V 3' and 'Y')
+  --tree         tree verification instead of a chain of drafts (docs/speculative.md;
+                 needs --hostkv and --draft, and a chip with 'V 7'); --temp T sharpens
+                 the draft model's probabilities when growing the tree (default 0.5);
+                 trees are laid out so the output stays exactly plain decoding's
+                 (tllm.host.tree.aligned_layout)
   --card         the constant weights from the board's microSD card instead of
                  USB (docs/microsd.md; the card chip, make flash-sd, and a card
                  written by scripts/card/write_card.py with the same options);
@@ -32,7 +37,6 @@ Best 3B configuration so far (docs/long_context.md, 86 s/token):
 """
 import struct
 import sys
-import threading
 import time
 
 
@@ -62,17 +66,24 @@ def main():
     cls_split = int(a[a.index("--cls-split") + 1]) if "--cls-split" in a else 0   # int8 rows for ids < N
     hostkv = "--hostkv" in a
     card = "--card" in a
+    tree = "--tree" in a                                  # tree verification (needs --hostkv and a draft model)
+    assert not tree or (hostkv and draft_name), "--tree needs --hostkv and --draft"
+    temp = float(a[a.index("--temp") + 1]) if "--temp" in a else 0.5
     if hostkv and lm_chunk is None:
         lm_chunk = 512                                    # every run may end the prompt or verify drafts
     model = bitnet.Bitnet(which)
     sp = bitnet.sp_tokenizer()
     ptoks = [bitnet.BOS] + sp.encode(prompt)
     prog = BitnetProgram(model, max_seq=seq, kmax=kmax, chunk=chunk, o_chunk=ochunk, lm_chunk=lm_chunk,
-                         cls_quant=cls_quant, cls_split=cls_split, host_kv=hostkv)
-    drafter = DraftModel(draft_name, seq + kmax) if draft_name else None
+                         cls_quant=cls_quant, cls_split=cls_split, host_kv=hostkv, tree=tree)
+    if tree:
+        from tllm.host.tree import TreeDrafter
+        drafter = TreeDrafter(draft_name, seq + kmax + 16, temp=temp)
+    else:
+        drafter = DraftModel(draft_name, seq + kmax) if draft_name else None
     # the drafting policy: the host model, prompt lookup, or the model with lookup where they agree
-    propose = drafter.propose if drafter else lookup_drafts
-    if drafter and "--lookup" in a:
+    propose = drafter.propose if (drafter and not tree) else lookup_drafts
+    if drafter and not tree and "--lookup" in a:
         propose = with_lookup(propose)
     img = None
     if card:
@@ -105,11 +116,11 @@ def main():
     assert b.p.read_exact(1, 1.0) == b"q"
     margin = 8192
     if spec or hostkv:
-        b.p.write(b"V\x03" if hostkv else b"V\x01")   # 3: also wait before every prefill run
+        b.p.write(b"V\x07" if tree else b"V\x03" if hostkv else b"V\x01")   # 3: also before prefill runs; 7: trees
         assert b.p.read_exact(1, 1.0) == b"v"
-    th = threading.Thread(target=b.reader, daemon=True)
-    th.start()
-    b.p.write(b"G" + struct.pack("<HH", len(ptoks), ngen) + struct.pack(f"<{len(ptoks)}H", *ptoks))
+    b.start_reader()
+    b.p.write(b"G" + struct.pack("<HH", len(ptoks), 0xFFFF if tree else ngen)    # tree mode: the host stops it
+              + struct.pack(f"<{len(ptoks)}H", *ptoks))
     if hostkv:
         t0 = time.time()
         sys.stdout.write(sp.decode(ptoks[1:]))
@@ -126,7 +137,8 @@ def main():
                   f"during it in {r['readback_s']:.0f}s (the stream waited {r['kv_wait_s']:.1f}s); "
                   f"{time.time() - t0:.0f}s elapsed]", file=sys.stderr)
         out = run_hostkv(b, prog, plan, ptoks, ngen, propose=propose if spec else None, on_run=on_run,
-                         margin=margin)
+                         margin=margin,
+                         tree=(lambda s, k: drafter.grow(s, k, align=8)) if tree else None)   # bit-exact layout
         print()
         print("text:", repr(sp.decode(ptoks[1:] + out)))
         print(f"{len(out)} tokens {out} in {time.time() - t0:.0f}s")

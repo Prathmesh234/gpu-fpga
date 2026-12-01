@@ -109,9 +109,15 @@ class SimHost:
     def feed(self, pos, toks, plen):
         return self.prog.words(pos, toks, plen, kv=self.kv)
 
-    def after_run(self, m, pos, new_pos):
+    def before_run(self, m, pos, parents):
+        """Tree mode: the run's tree table, as the host writes it with 'W'."""
+        base, words = self.prog.tree_rows(pos, parents)
+        m.sdram[base:base + len(words)] = words
+
+    def after_run(self, m, pos, new_pos, slots=None):
         """Positions pos .. new_pos-1 are final (prompt tokens and accepted
-        drafts): keep their K and V, as the host reads them with 'R'."""
-        for q in range(pos, new_pos):
-            a = self.kv.slot_addr(q - pos)
+        drafts): keep their K and V, as the host reads them back. slots (tree
+        mode): the batch slot of each, else slot q - pos."""
+        for i, q in enumerate(range(pos, new_pos)):
+            a = self.kv.slot_addr(slots[i] if slots is not None else q - pos)
             self.kv.put(q, m.sdram[a:a + self.prog.kv_store_words])

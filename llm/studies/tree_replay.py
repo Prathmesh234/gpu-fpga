@@ -25,104 +25,58 @@ agrees with the 3B more often than its probability says, so unsharpened
 ranking spends slots on side branches the chain needed.
 
   .venv/bin/python studies/tree_replay.py [--kmax 12 15] [--branch 1 4] [--temp 1 0.5] [--siblings 3]
+  .venv/bin/python studies/tree_replay.py --more ...   # also 8 more prompts (below)
+
+--more adds PROMPTS, whose continuations the float 3B generates once (40
+greedy tokens each, cached in cache/tree_replay_more.json): a stand-in for the
+chip's own greedy tokens, which differ from the float model's only where two
+logits nearly tie - fine for comparing drafting policies, not for predicting
+exact pass counts on the board.
 """
 import argparse
-import heapq
+import os
+import sys
 
 import numpy as np
 
-from draft_replay import CASES
-import os
-import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # this repo's tllm, not an installed one
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))                     # draft_replay's cases
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # this repo's tllm, not an installed one
+import json  # noqa: E402
 
+from draft_replay import CASES  # noqa: E402
+from tllm import paths  # noqa: E402
+from tllm.host.tree import TreeDrafter  # noqa: E402
 from tllm.models import bitnet  # noqa: E402
-from tllm.models.llama2c import causal_attention, rmsnorm  # noqa: E402
-from tllm.models.quant import linear  # noqa: E402
+
+PROMPTS = [
+    "The theory of relativity states that",
+    "My favorite food is",
+    "In 1492, Columbus",
+    "The best way to learn programming is",
+    "def fibonacci(n):",
+    "Q: What is the boiling point of water?\nA:",
+    "The three primary colors are",
+    "Once upon a time there was a dragon who",
+]
 
 
-class TreeDrafter:
-    """BitNet-xl with its KV cache for the accepted text, and tree steps on top."""
-
-    def __init__(self, which="xl", max_len=400):
-        self.m = bitnet.Bitnet(which)
-        self.cache = self.m.new_cache(max_len)
-        self.seq = []                      # tokens whose K/V the cache holds at 0..len-1
-
-    def sync(self, seq):
-        """Cache the K/V of seq[:-1] and run seq[-1] (the root); returns its logits."""
-        p = 0
-        while p < min(len(self.seq), len(seq) - 1) and self.seq[p] == seq[p]:
-            p += 1
-        logits = self.m.forward(np.array([seq[p:]]), self.cache, p)[0, -1]
-        self.seq = list(seq)
-        return logits
-
-    def step(self, tok, store_at, depth_pos, allowed):
-        """One tree node: token tok, K/V stored at cache index store_at, RoPE
-        position depth_pos; it attends to the cache indices in `allowed`."""
-        m, cfg = self.m, self.m.cfg
-        H, hd, eps = cfg.n_heads, cfg.head_size, cfg.rms_eps
-        x = m.embed[np.array([[tok]])]
-        pos = np.array([depth_pos])
-        S = store_at + 1
-        mask = np.ones((1, S), bool)                     # True: not attended
-        mask[0, list(allowed)] = False
-        for i, L in enumerate(m.layers):
-            h = rmsnorm(x, L["input"], eps)
-            q = linear(h, L["q"], 8).reshape(1, 1, H, hd)
-            k = linear(h, L["k"], 8).reshape(1, 1, cfg.n_kv_heads, hd)
-            v = linear(h, L["v"], 8).reshape(1, 1, cfg.n_kv_heads, hd)
-            q, k = m.rope(q, pos), m.rope(k, pos)
-            self.cache.store(i, store_at, k, v)
-            a = causal_attention(q, self.cache, i, S, mask, m.attn_int8)
-            a = rmsnorm(a, L["inner"], eps)
-            x = x + linear(a, L["o"], 8)
-            h = rmsnorm(x, L["post"], eps)
-            g = linear(h, L["gate"], 8)
-            with np.errstate(over="ignore"):
-                g = g * (np.float32(1.0) / (np.float32(1.0) + np.exp(-g))) * linear(h, L["up"], 8)
-            g = rmsnorm(g, L["ffn"], eps)
-            x = x + linear(g, L["down"], 8)
-        return linear(rmsnorm(x, m.final_norm, eps), m.lm_head, m.act_bits_head)[0, 0]
-
-
-def log_softmax(z):
-    z = z.astype(np.float64)
-    z = z - z.max()
-    return z - np.log(np.exp(z).sum())
-
-
-def grow_tree(d, seq, n_nodes, branch, temp=1.0):
-    """Up to n_nodes draft nodes after seq[-1]: [(token, parent, depth)], parent
-    -1 = the root (the current token)."""
-    P = len(seq) - 1                                     # the root's position
-    lp = log_softmax(d.sync(seq) / temp)
-    cand = []                                            # (-path log-prob, order, parent, token)
-    order = 0
-    for t in np.argsort(-lp)[:branch]:
-        heapq.heappush(cand, (-lp[t], order, -1, int(t)))
-        order += 1
-    nodes = []
-    while cand and len(nodes) < n_nodes:
-        nlp, _, parent, tok = heapq.heappop(cand)
-        depth = 1 if parent < 0 else nodes[parent][2] + 1
-        nodes.append((tok, parent, depth))
-        if len(nodes) == n_nodes:
-            break
-        i = len(nodes) - 1
-        anc, a = [], parent                              # cache indices of its ancestors
-        while a >= 0:
-            anc.append(P + 1 + a)
-            a = nodes[a][1]
-        allowed = list(range(P + 1)) + anc + [P + 1 + i]
-        lpc = log_softmax(d.step(tok, P + 1 + i, P + depth, allowed) / temp)
-        for t in np.argsort(-lpc)[:branch]:
-            heapq.heappush(cand, (nlp - lpc[t], order, i, int(t)))
-            order += 1
-    return nodes
+def more_cases(n_tokens=40):
+    """PROMPTS with the float 3B's greedy continuations (generated once, cached)."""
+    import os
+    path = os.path.join(paths.CACHE, "tree_replay_more.json")
+    cases = json.load(open(path)) if os.path.exists(path) else {}
+    todo = [p for p in PROMPTS if p not in cases]
+    if todo:
+        sp = bitnet.sp_tokenizer()
+        m = bitnet.Bitnet("3B")
+        for p in todo:
+            toks = [bitnet.BOS] + sp.encode(p)
+            cases[p] = m.generate(toks, n_tokens)[len(toks):]
+            print(f"3B: {p!r} -> {sp.decode(cases[p])!r}", flush=True)
+            json.dump(cases, open(path, "w"))
+        del m
+    return {p[:18]: (p, cases[p]) for p in PROMPTS}
 
 
 def chain_siblings(d, seq, n_nodes, n_sib):
@@ -154,7 +108,7 @@ def accepted(nodes, truth):
     return n
 
 
-def passes(d, prompt, ref, kmax, branch, temp=1.0, siblings=0):
+def passes(d, prompt, ref, kmax, branch, temp=1.0, siblings=0, lookup=0, align=None):
     """Weight passes to produce ref after prompt; tokens per pass."""
     seq, got, per = list(prompt), 0, []
     while got < len(ref):
@@ -165,7 +119,7 @@ def passes(d, prompt, ref, kmax, branch, temp=1.0, siblings=0):
         elif siblings:
             nodes = chain_siblings(d, seq, n_nodes, siblings)
         else:
-            nodes = grow_tree(d, seq, n_nodes, branch, temp)
+            nodes = [(t, p, 0) for t, p in d.grow(seq, n_nodes, branch, temp, lookup=lookup, align=align)]
         n = min(accepted(nodes, ref[got:]) + 1, len(ref) - got)
         seq += ref[got:got + n]
         got += n
@@ -180,22 +134,41 @@ def main():
     ap.add_argument("--temp", type=float, nargs="+", default=[1.0])
     ap.add_argument("--siblings", type=int, nargs="*", default=[],
                     help="also: the chain with the second choices at depths 1..S as leaves")
+    ap.add_argument("--lookup", type=int, default=0,
+                    help="trees: up to this many nodes for the prompt-lookup continuation (tllm.host.tree)")
+    ap.add_argument("--align", action="store_true",
+                    help="trees laid out bit-exactly (slot = depth mod 8, tllm.host.tree.aligned_layout)")
+    ap.add_argument("--more", action="store_true", help="also the 8 PROMPTS with the float 3B's continuations")
+    ap.add_argument("--only-more", action="store_true", help="only those")
     a = ap.parse_args()
+    cases = {} if a.only_more else dict(CASES)
+    if a.more or a.only_more:
+        cases.update(more_cases())                   # before the draft model: the 3B needs the memory
     sp = bitnet.sp_tokenizer()
-    d = TreeDrafter("xl")
-    for name, (text, ref) in CASES.items():
+    d = TreeDrafter("xl", 400)
+    totals = {}
+    for name, (text, ref) in cases.items():
         prompt = [bitnet.BOS] + sp.encode(text)
         for kmax in a.kmax:
             for branch in a.branch:
                 for temp in (a.temp if branch > 1 else [1.0]):
-                    per = passes(d, prompt, ref, kmax, branch, temp)
-                    kind = "chain" if branch == 1 else f"tree, top-{branch}, temp {temp:g}"
+                    per = passes(d, prompt, ref, kmax, branch, temp, lookup=a.lookup if branch > 1 else 0,
+                                 align=8 if (a.align and branch > 1) else None)
+                    kind = "chain" if branch == 1 else (f"tree, top-{branch}, temp {temp:g}"
+                                                        + (f", lookup {a.lookup}" if a.lookup else "")
+                                                        + (", aligned" if a.align else ""))
                     print(f"{name:18s} kmax {kmax:2d}  {kind:24s} {len(per):2d} passes "
                           f"({len(ref) / len(per):.1f} per pass)  {per}", flush=True)
+                    t = totals.setdefault((kmax, kind), [0, 0])
+                    t[0] += len(per)
+                    t[1] += len(ref)
             for s in a.siblings:
                 per = passes(d, prompt, ref, kmax, 1, siblings=s)
                 print(f"{name:18s} kmax {kmax:2d}  {'chain + ' + str(s) + ' siblings':24s} {len(per):2d} passes "
                       f"({len(ref) / len(per):.1f} per pass)  {per}", flush=True)
+    for (kmax, kind), (n, toks) in totals.items():
+        print(f"all texts          kmax {kmax:2d}  {kind:24s} {n:3d} passes for {toks} tokens "
+              f"({toks / n:.2f} per pass)", flush=True)
 
 
 if __name__ == "__main__":

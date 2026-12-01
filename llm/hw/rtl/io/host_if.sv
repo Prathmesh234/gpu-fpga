@@ -17,6 +17,10 @@
 // Command replies ('e', 'q', checksums, stats, 'R' data) are raw bytes; the
 // host only issues those while nothing is running.
 //
+// 'P' pos[2] (tree mode, 'V 7'): the position the next run starts at; 0xFFFF
+// ends generation (the chip sends 0xFFFF). In tree mode the chip emits every
+// batch slot's prediction from the current token on, and the host decides.
+//
 // 'Y' addr[3] n[3] reads like 'R', but in the background: the command returns
 // at once and the words follow in framed chunks, interleaved with the running
 // pass's messages, while the stream goes on (long-context mode reads the last
@@ -65,6 +69,10 @@ module host_if #(
     // its K/V in between)
     output reg         spec_en,
     output reg         spec_all,
+    // tree verification ('V' bit 2 with bits 0-1, docs/speculative.md): the
+    // chip reports every slot's prediction and starts each run at run_pos ('P')
+    output reg         tree_en,
+    output reg  [15:0] run_pos,
     output reg         dr_we,
     output reg  [3:0]  dr_waddr,
     output reg  [15:0] dr_wdata,
@@ -202,7 +210,7 @@ module host_if #(
         if (rst) begin
             hs <= H_CMD; rep_n <= 0; msg_hi_pend <= 1'b0; cr_pend <= 1'b0; sd_valid <= 1'b0; stats_pend <= 1'b0;
             w_left <= 0; w_issued <= 1'b0; ring_written <= 0; ring_base <= 21'd0; ring_lg <= 5'd8;
-            w_reserved <= 11'd0; spec_en <= 1'b0; spec_all <= 1'b0;
+            w_reserved <= 11'd0; spec_en <= 1'b0; spec_all <= 1'b0; tree_en <= 1'b0; run_pos <= 16'd0;
             k_msg_pend <= 1'b0; sd_div <= 8'd68; sd_wide <= 1'b0;
             y_on <= 1'b0; rd_wait <= 1'b0; y_cb <= 9'd0; r_get <= 24'd0;
         end else begin
@@ -269,7 +277,7 @@ module host_if #(
                         "S": begin rep <= stats[63:0]; rep_n <= 5'd8; stats_pend <= 1'b1; end
                         "W", "C", "R", "Y": begin nargs <= 3'd6; hs <= H_ARGS; end
                         "T", "Q", "G": begin nargs <= 3'd4; hs <= H_ARGS; end
-                        "I": begin nargs <= 3'd2; hs <= H_ARGS; end
+                        "I", "P": begin nargs <= 3'd2; hs <= H_ARGS; end
                         "V", "D": begin nargs <= 3'd1; hs <= H_ARGS; end
                         "F": if (SD != 0) begin nargs <= 3'd6; hs <= H_ARGS; end
                         "X": if (SD != 0) begin nargs <= 3'd1; hs <= H_ARGS; end
@@ -328,7 +336,7 @@ module host_if #(
                                 hs <= H_CMD;
                             end
                             "V": begin                                     // speculative mode on/off
-                                spec_en <= rxd[0]; spec_all <= rxd[0] & rxd[1];
+                                spec_en <= rxd[0]; spec_all <= rxd[0] & rxd[1]; tree_en <= rxd[0] & rxd[1] & rxd[2];
                                 rep <= {56'd0, 8'h76}; rep_n <= 5'd1; hs <= H_CMD;
                             end
                             "D": begin                                     // n drafts follow (2 bytes each)
@@ -336,6 +344,7 @@ module host_if #(
                                 if (rxd[3:0] == 0) begin dr_valid <= 1'b1; hs <= H_CMD; end
                                 else hs <= H_DRAFT;
                             end
+                            "P": begin run_pos <= {rxd, hargs[47:40]}; hs <= H_CMD; end   // the next run's position
                             "I": begin
                                 left <= {8'd0, rxd, hargs[47:40]}; im_waddr <= 10'h3FF;
                                 hs <= ({rxd, hargs[47:40]} == 0) ? H_CMD : H_IMEM;

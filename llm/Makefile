@@ -27,19 +27,19 @@ SIM       := build/sim
 .NOTPARALLEL:
 .PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system bitstream-fast flash-fast bitstream-sd flash-sd \
         sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd sim-sd sim-card \
-        sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv sim-hostkv-y \
+        sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv sim-hostkv-y sim-tree \
         isa dsp-check bitstream flash board-test board-soak qualify
 
 help:
 	@grep -E '^#   make' Makefile | sed 's/^#   //'
 	@echo; echo "RTL tests: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd"
-	@echo "           sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv sim-hostkv-y"
+	@echo "           sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv sim-hostkv-y sim-tree"
 
 test: test-python test-rtl
 test-quick: test-python rtl-units
 test-rtl: rtl-units rtl-system
 rtl-units: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-baudmeter sim-hostrd sim-sd sim-fp32 sim-vpu
-rtl-system: sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv sim-hostkv-y sim-card
+rtl-system: sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv sim-hostkv-y sim-tree sim-card
 
 test-python:
 	$(PY) -m pytest -q
@@ -128,6 +128,10 @@ sim-hostkv-y:                     # the same, each run's K/V read back ('Y') dur
 	$(PY) hw/sim/vectors/gen_hostkv_test.py 10 --overlap
 	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=400000 -DRING_LG=13 -DRAWB=2,hostkv_y)
 
+sim-tree:                         # tree verification: every slot's prediction, K/V from the accepted slots
+	$(PY) hw/sim/vectors/gen_tree_test.py 12
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=400000 -DRING_LG=13 -DRAWB=2,tree)
+
 # ---- generated sources, bitstream, board
 isa:                              # regenerate hw/rtl/include/isa_fields.svh from tllm/isa.py
 	$(PY) -m tllm.isa
@@ -182,7 +186,7 @@ board-test:                       # every check compares the board with the bit-
 	$(PY) scripts/board/spec_smoke.py oracle
 	$(PY) scripts/board/spec_smoke.py oracle --kmax 12
 	$(PY) scripts/board/ring_readback.py
-	$(PY) scripts/board/hostkv_smoke.py both
+	$(PY) scripts/board/hostkv_smoke.py all
 	$(PY) scripts/board/unit_ops.py
 
 # make qualify FS=build/x.fs: flash a bitstream, then the board suite and the soak
@@ -191,8 +195,9 @@ qualify:
 	. $(OSS) && openFPGALoader -b tangnano20k $(FS)
 	$(MAKE) board-test board-soak
 
-# qualify a new bitstream: 10 long-context runs (~1 s each on the board) catch
-# rare faults from timing paths nextpnr does not report; a bitstream that fails
-# any of them is not used (docs/bringup.md)
+# qualify a new bitstream: 12 long-context runs (~1 s each on the board: no
+# drafts, half-right drafts, a tree of drafts) catch rare faults from timing
+# paths nextpnr does not report; a bitstream that fails any of them is not
+# used (docs/bringup.md)
 board-soak:
-	$(PY) scripts/board/hostkv_smoke.py both --repeat 5
+	$(PY) scripts/board/hostkv_smoke.py all --repeat 4

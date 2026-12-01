@@ -318,7 +318,7 @@ class Board:
                     self.lock.notify_all()
 
 
-def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=8192, overlap=True):
+def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=8192, overlap=True, tree=None):
     """Long-context mode on the board (docs/long_context.md): the K/V of every
     position lives on the host. Expects the image uploaded, prog.program_for(0)
     loaded, the ring set up ('Q'), 'V 3' sent, b.reader running and 'G' sent.
@@ -333,21 +333,31 @@ def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=81
                      before the run overwrites the slots
       overlap=False: before the next run ('R'), with the drafts made meanwhile
       propose(seq, k) -> up to k drafts (None: no drafts)
+      tree(seq, k)    -> up to k nodes [(token, parent)] (tllm.host.tree):
+                      tree verification instead - prog compiled with tree=True,
+                      the chip in 'V 7' mode and 'G' sent with ngen 0xFFFF.
+                      Before each run the host writes the run's tree table
+                      ('W') and position ('P'); the chip reports every slot's
+                      prediction and the host keeps the path they confirm.
+                      'P' 0xFFFF ends generation.
       on_run(info)    called after each run with a dict of what it did
     Returns the generated tokens."""
     from tllm.host.kvstore import KVStore
+    from tllm.host.tree import walk
     kv = KVStore(prog)
     kmax, S, plen = prog.kmax, prog.S, len(prompt)
     assert plen + ngen <= S, f"prompt + tokens ({plen} + {ngen}) exceed the context ({S})"
+    assert tree is None or prog.tree, "tree verification needs a program compiled with tree=True"
     seq, pos, runs, sent = list(prompt), 0, 0, 0
+    npred = 0           # the chip's messages consumed so far (tree mode reports more than it keeps)
     LW = kv.layer_words
 
-    def read_back(p0, p1):
-        """Positions p0 .. p1-1 (slots 0 ..), layer-major; returns its duration."""
+    def read_back(p0, slots):
+        """Positions p0, p0+1, .. from these batch slots, layer-major; returns its duration."""
         t = time.time()
         for L in range(prog.nl):
-            for q in range(p0, p1):
-                kv.put_layer(q, L, b.read_bg(kv.slot_addr(q - p0) + L * LW, LW))
+            for i, s in enumerate(slots):
+                kv.put_layer(p0 + i, L, b.read_bg(kv.slot_addr(s) + L * LW, LW))
         return time.time() - t
 
     def batch_at(pos):
@@ -365,12 +375,23 @@ def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=81
         wait0 = kv.wait_s
         # ---- this run's batch, by the chip's rules
         prefill, first, k = batch_at(pos)
-        if early is not None and early[0] == (len(seq), k):
+        nodes = []
+        if tree is not None:
+            nodes = list(tree(seq, k))[:k] if (not prefill and k > 0) else []
+            drafts = [max(t, 0) for t, _ in nodes]          # a placeholder node (token -1) runs as 0
+        elif early is not None and early[0] == (len(seq), k):
             drafts = list(early[1].result())[:k]             # re-raises if the draft model failed
         else:
             drafts = list(propose(seq, k))[:k] if (propose and k > 0) else []
         early = None
         toks = first + drafts
+        root = len(first) - 1                               # the current token's batch slot
+        if tree is not None:
+            # the run's tree table (a chain inside the prompt) and its position
+            parents = list(range(-1, root)) + [root if p < 0 else root + 1 + p for _, p in nodes]
+            base, words = prog.tree_rows(pos, parents)
+            b.send(b"W" + struct.pack("<I", base)[:3] + struct.pack("<I", len(words))[:3] + words.tobytes())
+            b.send(b"P" + struct.pack("<H", pos))
         if runs:
             b.load_program(prog.program_for(pos))           # the chip waits for 'D' meanwhile
         b.send(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
@@ -388,36 +409,57 @@ def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=81
         with b.lock:                                         # every run ends with 0xFFFE
             while b.runs_done < runs and not b.done:
                 b.lock.wait(0.5)
-            new = b.tokens[len(seq) - plen:]
+            got = b.tokens[npred:]
+        npred += len(got)
         # the protocol's invariants: a prefill run emits nothing; an emitting run
-        # emits its accepted drafts, then the chip's own token
+        # emits its accepted drafts, then the chip's own token - or, in tree mode,
+        # the prediction at every slot from the current token on
+        slots = None                                         # final positions' batch slots (None: in order)
         if prefill:
-            assert not new, f"run {runs} (prefill at {pos}) emitted {new}"
-        elif not b.done or new:
-            assert 1 <= len(new) <= len(drafts) + 1 and new[:-1] == drafts[:len(new) - 1], \
-                f"run {runs} at {pos}: drafts {drafts}, tokens {new}"
+            assert not got, f"run {runs} (prefill at {pos}) emitted {got}"
+            new = []
+        elif tree is not None:
+            assert len(got) == len(toks) - root, f"run {runs} at {pos}: {len(got)} predictions for {len(toks)} slots"
+            path, nxt = walk(nodes, got)
+            new = [nodes[i][0] for i in path] + [nxt]
+            slots = list(range(root + 1)) + [root + 1 + i for i in path]
+        else:
+            if not b.done or got:
+                assert 1 <= len(got) <= len(drafts) + 1 and got[:-1] == drafts[:len(got) - 1], \
+                    f"run {runs} at {pos}: drafts {drafts}, tokens {got}"
+            new = got
         seq += new
-        new_pos = pos + kmax if prefill else (plen - 1 if pos < plen else pos) + len(new)
+        new_pos = pos + kmax if prefill else pos + root + len(new)
+        if slots is None:
+            slots = list(range(new_pos - pos))
         t1 = time.time()
         if len(seq) - plen < ngen:
             if overlap:
                 # read back in the background; the next run's drafts are made meanwhile
-                readback = pool.submit(read_back, pos, new_pos)
+                readback = pool.submit(read_back, pos, slots)
             else:
                 # the next run's drafts depend only on the tokens: compute them on
                 # another thread while the finished positions' K/V are read back
                 _, _, k_next = batch_at(new_pos)
-                if propose and k_next > 0:
+                if propose and k_next > 0 and tree is None:
                     early = ((len(seq), k_next), pool.submit(propose, list(seq), k_next))
-                for q in range(pos, new_pos):
-                    kv.put(q, b.read(kv.slot_addr(q - pos), prog.kv_store_words))
+                for i, q in enumerate(range(pos, new_pos)):
+                    kv.put(q, b.read(kv.slot_addr(slots[i]), prog.kv_store_words))
                 readback_s = time.time() - t1
         if on_run:
             # readback_s: overlap - the previous run's readback, done during this run;
             # kv_wait_s: how long this run's stream waited for it
             on_run(dict(run=runs, pos=pos, batch=len(toks), drafts=drafts, tokens=new,
                         ring_words=sent - sent0, stream_s=t1 - t0, readback_s=readback_s,
-                        kv_wait_s=kv.wait_s - wait0, positions_read=new_pos - pos))
+                        kv_wait_s=kv.wait_s - wait0, positions_read=new_pos - pos,
+                        tree=nodes if tree is not None else None))
         pos = new_pos
+    if tree is not None and not b.done:                      # tree mode: the host ends generation
+        b.send(b"P\xff\xff")
+        b.send(b"D\x00")
+        with b.lock:
+            deadline = time.time() + 10
+            while not b.done and time.time() < deadline:
+                b.lock.wait(0.5)
     pool.shutdown(wait=False)
     return seq[plen:plen + ngen]

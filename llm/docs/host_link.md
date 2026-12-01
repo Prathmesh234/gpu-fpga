@@ -48,7 +48,8 @@ including while the chip runs (weights and drafts arrive during generation).
 | `I` | n[2] instructions[16n] | load IMEM[0..n) (written in 32-bit lanes) |
 | `Q` | base[3] lg[1] | the weight ring is 2^lg words at base (256-aligned); reply `q` |
 | `T` | mode[1] n[3] payload | append n words to the ring: mode 0 = 4n raw bytes; mode 1 = 16n/5 base-3 bytes (5 trits per byte), unpacked to ternary words |
-| `V` | mode[1] | bit 0: speculative mode on/off; bit 1 (with bit 0, `V 3`): also wait for `D` before every prefill run and end it with 0xFFFE (long-context mode); reply `v` |
+| `V` | mode[1] | bit 0: speculative mode on/off; bit 1 (with bit 0, `V 3`): also wait for `D` before every prefill run and end it with 0xFFFE (long-context mode); bit 2 (`V 7`): tree verification - the chip reports every slot's prediction and takes each run's position from `P` (docs/speculative.md); reply `v` |
+| `P` | pos[2] | tree mode: the next run starts at pos; 0xFFFF ends generation (the chip sends 0xFFFF) |
 | `D` | n[1] tokens[2n] | drafts (n <= 14) for the next run |
 | `G` | plen[2] ngen[2] tokens[2 plen] | start: the prompt, then generate ngen tokens |
 | `S` | | reply 16 bytes of cycle counters: total, (0), MXU, (0) |

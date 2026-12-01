@@ -55,6 +55,49 @@ and acceptance reads the predictions from offset `aoff = PLEN-1-POS` instead
 of 0. Without drafts every expression reduces to the plain behaviour. With
 oracle drafts this saved one pass of five on the tiny test model.
 
+## 4. Tree verification
+
+A chain wastes the pass when its first guess is wrong: the pass yields one
+token, however good the rest was. A **tree** spends some slots on
+alternatives - the draft model's second choice after the current token, a
+branch after that - and the chip keeps the longest path its own predictions
+confirm (docs/ablations/tree_drafts.md: 7 passes instead of 10 for a story,
+the chain's 10 for factual text, replayed on the 3B's board outputs).
+
+Each batch slot is one node; its parent sits in an earlier slot. Long-context
+mode already compiles a program per run, so the tree costs little hardware:
+
+- **RoPE at the node's depth, attention to its ancestors only.** Before the
+  run the host writes a *tree table* (`W`): per slot its RoPE row (position P
+  + depth) and a 16-entry mask over the batch, 0 for the slot itself and its
+  ancestors, -1e9 elsewhere. The run's program loads the slot's row with
+  position-stride addressing and adds the mask to the attention scores before
+  the softmax (`BitnetProgram(tree=True)`, `tree_rows`). The VPU's exp turns
+  -1e9 into exactly 0, so a masked slot adds exact zeros.
+- **Bit-exact only when aligned.** The VPU sums the softmax's exponentials in
+  8 interleaved partial sums (element i into sum i mod 8). A node computed in
+  slot s instead of at its depth d moves its ancestors' terms into other
+  partial sums than plain decoding would, and the last bit can differ: the
+  first board run of an unaligned tree matched every token but differed from
+  plain decoding in one K scale by 1 ulp - exactly what the reference
+  simulator computes for that tree. So the host lays trees out with slot =
+  depth (mod 8): depth d in slot d (the main chain) or d + 8 (one
+  alternative per depth, any parent one level up), placeholders in unused
+  slots (`tllm.host.tree.aligned_layout`, `grow(align=8)`). Then every token
+  and K/V word is plain decoding's, in the reference simulator
+  (`tests/test_tree.py`) and on the board (`hostkv_smoke.py tree`).
+- **The host decides.** In tree mode (`V 7`) the chip does not compare drafts:
+  it reports its prediction at every slot from the current token on, then
+  0xFFFE, and starts each run at the position the host sends (`P pos`; `P
+  0xFFFF` ends generation). The host walks the tree (`tllm.host.tree.walk`),
+  keeps the confirmed path and reads the K/V of the path's slots back to
+  their positions.
+- **The drafts.** `tllm.host.tree.TreeDrafter` grows the tree best-first by
+  the draft model's path probability, sharpened (temperature 0.5) so the tree
+  stays as deep as a chain where the draft model is right, keeping only
+  nodes the aligned layout can place; each node is one draft-model step with
+  the tree's attention mask, the same work as a chain.
+
 ## Where the drafts come from
 
 | source | how | cost |
@@ -90,8 +133,12 @@ breakdowns: docs/ablations/tokens_per_pass.md.
 ## Code
 
 - chip: `hw/rtl/control/ctrl.sv` (SETK, LOOPK, S_WAITK / S_WAITD, S_ACC /
-  S_EMIT / S_NEXT), `hw/rtl/io/host_if.sv` (`V`, `D`, the draft RAM)
-- reference: `tllm/iss/machine.py` (`run(..., drafts=...)`)
-- compiler: `tllm/compiler/bitnet.py` (`_program_prefill`, chunked classifier)
-- host: `tllm/host/stream.py` (`lookup_drafts`, `DraftModel`), `scripts/run_streamed.py`
-- tests: `make sim-prefill sim-spec sim-spec-split`, `scripts/board/spec_smoke.py`
+  S_EMIT / S_NEXT; tree mode: every slot's prediction, `pos` from `P`),
+  `hw/rtl/io/host_if.sv` (`V`, `D`, `P`, the draft RAM)
+- reference: `tllm/iss/machine.py` (`run(..., drafts=...)`, `run(..., tree=...)`)
+- compiler: `tllm/compiler/bitnet.py` (`_program_prefill`, chunked classifier,
+  `tree=True` and `tree_rows`)
+- host: `tllm/host/stream.py` (`lookup_drafts`, `DraftModel`, `run_hostkv(tree=...)`),
+  `tllm/host/tree.py`, `scripts/run_streamed.py`
+- tests: `make sim-prefill sim-spec sim-spec-split sim-tree`, `tests/test_tree.py`,
+  `scripts/board/spec_smoke.py`, `scripts/board/hostkv_smoke.py tree`

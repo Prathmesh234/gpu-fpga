@@ -83,6 +83,8 @@ module ctrl #(
     // speculative verification: drafts from the host
     input  wire        spec_en,
     input  wire        spec_all,        // wait for 'D' before every run, prefill runs too
+    input  wire        tree_en,         // tree verification: emit every slot's prediction,
+    input  wire [15:0] run_pos,         //   start each run at run_pos ('P'; 0xFFFF: stop)
 
     input  wire        dr_we,
     input  wire [3:0]  dr_waddr,
@@ -215,7 +217,8 @@ module ctrl #(
     // within the batch (0 in generation; plen-1-pos in the run that ends the prompt)
     reg [3:0] aoff;
     reg       pf_got;       // drafts for the prompt-finishing run received
-    assign b_ra = (st == S_ACC) ? (aoff + acc) : K;
+    // S_ACC compares best[aoff+acc]; tree mode's S_EMIT sends best[aoff+emi]
+    assign b_ra = (st == S_ACC) ? (aoff + acc) : (st == S_EMIT && tree_en) ? (aoff + emi) : K;
     assign d_ra = (st == S_ACC) ? acc : emi;
 
     // advance the pc, honouring an active head loop
@@ -412,6 +415,13 @@ module ctrl #(
                         // generation run (current token at index 0)
                         aoff <= (pos < plen) ? (plen[3:0] - 4'd1 - pos[3:0]) : 4'd0;
                         acc <= 4'd0; emi <= 4'd0; st <= S_ACC;
+                        // tree mode: no verification here - every slot's prediction from
+                        // the current token on goes to the host, which walks the tree
+                        if (tree_en) begin
+                            acc <= batch[3:0] - 4'd1 - ((pos < plen) ? (plen[3:0] - 4'd1 - pos[3:0]) : 4'd0);
+                            samp <= 16'd0;      // no current token of its own: the host picks it
+                            st <= S_EMIT;
+                        end
                     end
                 end
                 // count the drafts that equal the chip's own prediction one position earlier
@@ -423,7 +433,7 @@ module ctrl #(
                 // emit the accepted drafts, then the prediction after them
                 S_EMIT: begin
                     tok_valid <= 1'b1;
-                    tok_out <= (emi < acc) ? draft_r : samp;
+                    tok_out <= tree_en ? bidx_r : (emi < acc) ? draft_r : samp;
                     emitted <= emitted + 1'b1;
                     if (emi == acc) st <= S_NEXT;
                     else emi <= emi + 4'd1;
@@ -433,7 +443,7 @@ module ctrl #(
                     // speculative mode: mark the end of this run's tokens so the host
                     // knows how many drafts were accepted before choosing new ones
                     if (spec_en) begin tok_valid <= 1'b1; tok_out <= 16'hFFFE; end
-                    if (emitted >= ngen) st <= S_STOPW;
+                    if (emitted >= ngen && !tree_en) st <= S_STOPW;   // tree mode: the host stops ('P' 0xFFFF)
                     else begin
                         // the newest token (samp) is the next run's current token
                         pos <= ((pos < plen) ? (plen - 16'd1) : pos) + {12'd0, acc} + 16'd1;
@@ -445,11 +455,19 @@ module ctrl #(
                 S_WAITK: if (draft_ok) begin
                     draft_ok <= 1'b0; nd_run <= nd; pf_got <= 1'b1;
                     st <= S_FETCH;
+                    if (tree_en) begin                  // the host's position for this run
+                        if (run_pos == 16'hFFFF) st <= S_STOPW;
+                        else pos <= run_pos;
+                    end
                 end
                 // generation with drafts: wait for the host's drafts for this run
                 S_WAITD: if (draft_ok) begin
                     draft_ok <= 1'b0; nd_run <= nd;
                     st <= S_FETCH;
+                    if (tree_en) begin
+                        if (run_pos == 16'hFFFF) st <= S_STOPW;
+                        else pos <= run_pos;
+                    end
                 end
                 S_ENDTOK:  st <= S_ENDTOK2;
                 S_ENDTOK2: begin

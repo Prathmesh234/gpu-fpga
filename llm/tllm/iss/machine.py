@@ -175,7 +175,7 @@ class Machine:
             raise ValueError(f"DMA mode {mode}")
 
     # ------------------------------------------------------------------ run
-    def run(self, prompt, ngen, max_steps=10**8, trace=None, drafts=None, host=None):
+    def run(self, prompt, ngen, max_steps=10**8, trace=None, drafts=None, host=None, tree=None):
         """Generate ngen tokens after `prompt`. A run of the program covers
         BATCH positions: prefill batches inside the prompt; in generation the
         current token plus up to KMAX-1 drafts from drafts(seq) (speculative
@@ -184,7 +184,14 @@ class Machine:
 
         host (long-context mode, tllm.host.kvstore.SimHost): supplies each
         run's program (host.program(pos)) and stream (host.feed) and is told
-        after each run which positions became final (host.after_run)."""
+        after each run which positions became final (host.after_run).
+
+        tree (tree verification, docs/speculative.md; with a host): tree(seq,
+        k) -> up to k draft nodes [(token, parent)], parent -1 = the current
+        token, else an earlier node. Before the run host.before_run(m, pos,
+        parents) writes the tree table; after it the chip reports every
+        slot's prediction (self.tree_emits) and the host keeps the longest
+        path the predictions confirm."""
         prog = [isa.decode(w) for w in self.imem]
         feed = host.feed if host is not None else self.feed
         plen = len(prompt)
@@ -194,28 +201,44 @@ class Machine:
         hs_scr = hs_xb = hs_sd = kvshift = ls_sd = ks_sd = 0
         kmax = 1
         self.runs = 0
+        self.tree_emits = []                 # tree mode: per token-emitting run, the slots' predictions
         while True:
             if host is not None:               # this run's own program (loaded while the chip waits)
                 self.imem = host.program(pos)
                 prog = [isa.decode(w) for w in self.imem]
             run_drafts = []        # asked at most once per run, when a token-emitting run is planned
+            parents = []           # tree mode: the batch slots' parents (for the tree table)
 
-            def get_drafts():
-                if not run_drafts and drafts:
-                    run_drafts.append(list(drafts(seq)))
-                return run_drafts[0] if run_drafts else []
+            def get_drafts(k):
+                if not run_drafts:
+                    if tree:
+                        nodes = list(tree(seq, k))[:k]
+                        # placeholder nodes (token -1, tllm.host.tree.aligned_layout) run as token 0
+                        run_drafts.append(([max(t, 0) for t, _ in nodes], [p for _, p in nodes],
+                                           [t for t, _ in nodes]))
+                    elif drafts:
+                        run_drafts.append((list(drafts(seq)), None, None))
+                return run_drafts[0][:2] if run_drafts else ([], None)
 
             def plan(kmax):
                 if pos < plen:
                     left = plen - pos
                     if left > kmax:                  # prefill batch inside the prompt
                         return kmax, seq[pos:pos + kmax], []
-                    d = get_drafts()[:kmax - left]   # the run that ends the prompt
-                    return left + len(d), seq[pos:plen] + d, d
-                d = get_drafts()[:kmax - 1]
-                return 1 + len(d), [seq[pos]] + d, d
+                    d, par = get_drafts(kmax - left)  # the run that ends the prompt
+                    d = d[:kmax - left]
+                    root = left - 1
+                else:
+                    d, par = get_drafts(kmax - 1)
+                    d = d[:kmax - 1]
+                    root = 0
+                if par is not None:                  # node i is batch slot root+1+i
+                    parents[:] = list(range(-1, root)) + [root if p < 0 else root + 1 + p for p in par[:len(d)]]
+                return root + 1 + len(d), seq[pos:pos + root + 1] + d, d
             batch, run_toks, dr = plan(kmax)
             self.best = [None] * max(batch, 1)
+            if tree and host is not None:        # the tree table (a chain inside the prompt)
+                host.before_run(self, pos, parents if parents else list(range(-1, batch - 1)))
 
             def refeed():
                 if feed is not None:
@@ -256,6 +279,8 @@ class Machine:
                             if nb != batch:
                                 batch, run_toks, dr = nb, nt, ndr
                                 self.best = [None] * batch
+                                if tree and host is not None:
+                                    host.before_run(self, pos, parents if parents else list(range(-1, batch - 1)))
                                 refeed()
                             K = batch - 1
                     elif op == isa.OP_SETH:
@@ -340,12 +365,30 @@ class Machine:
             # the run that ends the prompt, at batch index aoff; else index 0)
             cur = plen - 1 if pos < plen else pos
             aoff = cur - pos
-            acc = 0
-            while acc < len(dr) and aoff + acc + 1 < batch and preds[aoff + acc] == dr[acc]:
-                acc += 1
-            new = dr[:acc] + [preds[aoff + acc]]
-            if host is not None:             # final: the prompt's rest, the current token, accepted drafts
-                host.after_run(self, pos, cur + acc + 1)
+            if tree:
+                # the chip reports every slot's prediction; the host keeps the
+                # longest path of nodes whose tokens the predictions confirm
+                self.tree_emits.append(preds[aoff:batch])
+                raw = [None] * (aoff + 1) + list(run_drafts[0][2])    # placeholders keep token -1
+                path, node = [], aoff
+                while True:
+                    nxt = next((s for s in range(node + 1, batch)
+                                if parents[s] == node and raw[s] == preds[node]), None)
+                    if nxt is None:
+                        break
+                    path.append(nxt)
+                    node = nxt
+                acc = len(path)
+                new = [run_toks[s] for s in path] + [preds[node]]
+                if host is not None:
+                    host.after_run(self, pos, cur + acc + 1, slots=list(range(aoff + 1)) + path)
+            else:
+                acc = 0
+                while acc < len(dr) and aoff + acc + 1 < batch and preds[aoff + acc] == dr[acc]:
+                    acc += 1
+                new = dr[:acc] + [preds[aoff + acc]]
+                if host is not None:         # final: the prompt's rest, the current token, accepted drafts
+                    host.after_run(self, pos, cur + acc + 1)
             pos = cur + acc + 1
             for t in new:
                 out.append(t)
