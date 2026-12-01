@@ -161,20 +161,44 @@ class Board:
         self.lock = threading.Condition()
         self.raw = bytearray()    # an 'R' reply being collected by the reader thread
         self.raw_want = 0
+        self.ydata = bytearray()  # a 'Y' read's words, from its chunks
+        self.ychunk = 0           # bytes of the current 'Y' chunk still to come
+        self.wlock = threading.Lock()
+
+    def send(self, data):
+        """One whole command: the stream and a background readback share the link."""
+        with self.wlock:
+            self.p.write(data)
 
     def load_program(self, prog):
         """Write IMEM ('I'). Safe while the chip waits for 'D' between runs: it
         fetches nothing there and starts the next run at instruction 0."""
         from tllm import isa
-        self.p.write(b"I" + struct.pack("<H", len(prog)) + b"".join(isa.to_bytes(p) for p in prog))
+        self.send(b"I" + struct.pack("<H", len(prog)) + b"".join(isa.to_bytes(p) for p in prog))
+
+    def read_bg(self, addr, n, timeout=None):
+        """n SDRAM words with 'Y': possible while a pass runs - the words come in
+        0xC000|m chunks between its messages (hw/rtl/io/host_if.sv). One read at
+        a time; ~67 KB/s, like 'R'."""
+        with self.lock:
+            self.ydata = bytearray()
+        self.send(b"Y" + struct.pack("<I", addr)[:3] + struct.pack("<I", n)[:3])
+        deadline = time.time() + (timeout or 10 + 4 * n / 40e3)
+        with self.lock:
+            while len(self.ydata) < 4 * n:
+                if time.time() > deadline or self.done:
+                    raise RuntimeError(f"Y {addr:#x}: {len(self.ydata)} of {4 * n} bytes")
+                self.lock.wait(0.5)
+            data = bytes(self.ydata)
+        return np.frombuffer(data, dtype=np.uint32).copy()
 
     def read(self, addr, n):
-        """n SDRAM words with 'R' (~54 KB/s), while the reader thread runs and the
+        """n SDRAM words with 'R' (~67 KB/s), while the reader thread runs and the
         chip sends no messages (idle, or waiting between runs): the reader hands
         the raw reply bytes over instead of parsing them as messages."""
         with self.lock:
             self.raw, self.raw_want = bytearray(), 4 * n
-        self.p.write(b"R" + struct.pack("<I", addr)[:3] + struct.pack("<I", n)[:3])
+        self.send(b"R" + struct.pack("<I", addr)[:3] + struct.pack("<I", n)[:3])
         deadline = time.time() + 5 + 4 * n / 40e3
         with self.lock:
             while len(self.raw) < self.raw_want:
@@ -183,6 +207,20 @@ class Board:
                 self.lock.wait(0.5)
             data, self.raw_want = bytes(self.raw), 0
         return np.frombuffer(data, dtype=np.uint32).copy()
+
+    def start_reader(self):
+        """Run reader() on a thread (kept, so close() can wait for it)."""
+        self.thread = threading.Thread(target=self.reader, daemon=True)
+        self.thread.start()
+        return self.thread
+
+    def close(self):
+        """Stop the reader thread, then release the USB device - closing it under
+        a running read raises in the thread."""
+        self.done = True
+        if getattr(self, "thread", None) is not None:
+            self.thread.join(2.0)
+        self.p.close()
 
     def reader(self):
         buf = b""
@@ -194,7 +232,17 @@ class Board:
                     self.raw += buf[:take]
                     buf = buf[take:]
                     self.lock.notify_all()
-            while len(buf) >= 2:
+            while buf:
+                if self.ychunk:                               # inside a 'Y' chunk: data bytes
+                    take = min(self.ychunk, len(buf))
+                    with self.lock:
+                        self.ydata += buf[:take]
+                        self.ychunk -= take
+                        self.lock.notify_all()
+                    buf = buf[take:]
+                    continue
+                if len(buf) < 2:
+                    break
                 v = buf[0] | (buf[1] << 8)
                 buf = buf[2:]
                 with self.lock:
@@ -202,6 +250,8 @@ class Board:
                         self.done = True
                     elif v == 0xFFFE:
                         self.runs_done += 1
+                    elif 0xC001 <= v <= 0xC040:               # a 'Y' chunk of (v & 0xFF) words follows
+                        self.ychunk = 4 * (v & 0xFF)
                     elif v & 0x8000:
                         k = v & 0x3FFF
                         # credits are k mod 2^14 in units of 4096 words
@@ -215,15 +265,20 @@ class Board:
                     self.lock.notify_all()
 
 
-def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=8192):
+def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=8192, overlap=True):
     """Long-context mode on the board (docs/long_context.md): the K/V of every
     position lives on the host. Expects the image uploaded, prog.program_for(0)
     loaded, the ring set up ('Q'), 'V 3' sent, b.reader running and 'G' sent.
 
     Every run waits for 'D' (prefill runs too) and ends with 0xFFFE. Between
-    runs the host reads the finished positions' K/V back from their slots,
-    loads the next run's program and sends its drafts; each run's stream
-    carries the past K/V block of every (layer, head).
+    runs the host loads the next run's program and sends its drafts; each
+    run's stream carries the past K/V block of every (layer, head). The
+    finished positions' K/V is read back from their slots
+      overlap=True:  during the next run ('Y', layer by layer on another
+                     thread); the stream sends a layer's first past K/V block
+                     only once that layer is back - so the reads also finish
+                     before the run overwrites the slots
+      overlap=False: before the next run ('R'), with the drafts made meanwhile
       propose(seq, k) -> up to k drafts (None: no drafts)
       on_run(info)    called after each run with a dict of what it did
     Returns the generated tokens."""
@@ -232,6 +287,15 @@ def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=81
     kmax, S, plen = prog.kmax, prog.S, len(prompt)
     assert plen + ngen <= S, f"prompt + tokens ({plen} + {ngen}) exceed the context ({S})"
     seq, pos, runs, sent = list(prompt), 0, 0, 0
+    LW = kv.layer_words
+
+    def read_back(p0, p1):
+        """Positions p0 .. p1-1 (slots 0 ..), layer-major; returns its duration."""
+        t = time.time()
+        for L in range(prog.nl):
+            for q in range(p0, p1):
+                kv.put_layer(q, L, b.read_bg(kv.slot_addr(q - p0) + L * LW, LW))
+        return time.time() - t
 
     def batch_at(pos):
         """(prefill run?, tokens of the batch before drafts, room for drafts) at pos."""
@@ -242,8 +306,10 @@ def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=81
 
     pool = ThreadPoolExecutor(max_workers=1)
     early = None        # ((tokens so far, k), Future): the next run's drafts, made during the readback
+    readback = None     # overlap: Future of the last run's readback (its duration)
     while len(seq) - plen < ngen and not b.done:
         t0 = time.time()
+        wait0 = kv.wait_s
         # ---- this run's batch, by the chip's rules
         prefill, first, k = batch_at(pos)
         if early is not None and early[0] == (len(seq), k):
@@ -254,16 +320,18 @@ def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=81
         toks = first + drafts
         if runs:
             b.load_program(prog.program_for(pos))           # the chip waits for 'D' meanwhile
-        b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
+        b.send(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
         sent0 = sent
         for seg in plan.segments(pos, toks, plen, kv):
             for n, cmd in seg.cmds:
                 with b.lock:
                     while sent + n > b.credit + prog.ring_size - margin and not b.done:
                         b.lock.wait(0.5)
-                b.p.write(cmd)
+                b.send(cmd)
                 sent += n
         runs += 1
+        readback_s = readback.result() if readback is not None else 0.0   # done: the stream needed all of it
+        readback = None
         with b.lock:                                         # every run ends with 0xFFFE
             while b.runs_done < runs and not b.done:
                 b.lock.wait(0.5)
@@ -279,17 +347,24 @@ def run_hostkv(b, prog, plan, prompt, ngen, propose=None, on_run=None, margin=81
         new_pos = pos + kmax if prefill else (plen - 1 if pos < plen else pos) + len(new)
         t1 = time.time()
         if len(seq) - plen < ngen:
-            # the next run's drafts depend only on the tokens: compute them on
-            # another thread while the finished positions' K/V are read back
-            _, _, k_next = batch_at(new_pos)
-            if propose and k_next > 0:
-                early = ((len(seq), k_next), pool.submit(propose, list(seq), k_next))
-            for q in range(pos, new_pos):
-                kv.put(q, b.read(kv.slot_addr(q - pos), prog.kv_store_words))
+            if overlap:
+                # read back in the background; the next run's drafts are made meanwhile
+                readback = pool.submit(read_back, pos, new_pos)
+            else:
+                # the next run's drafts depend only on the tokens: compute them on
+                # another thread while the finished positions' K/V are read back
+                _, _, k_next = batch_at(new_pos)
+                if propose and k_next > 0:
+                    early = ((len(seq), k_next), pool.submit(propose, list(seq), k_next))
+                for q in range(pos, new_pos):
+                    kv.put(q, b.read(kv.slot_addr(q - pos), prog.kv_store_words))
+                readback_s = time.time() - t1
         if on_run:
+            # readback_s: overlap - the previous run's readback, done during this run;
+            # kv_wait_s: how long this run's stream waited for it
             on_run(dict(run=runs, pos=pos, batch=len(toks), drafts=drafts, tokens=new,
-                        ring_words=sent - sent0, stream_s=t1 - t0, readback_s=time.time() - t1,
-                        positions_read=new_pos - pos))
+                        ring_words=sent - sent0, stream_s=t1 - t0, readback_s=readback_s,
+                        kv_wait_s=kv.wait_s - wait0, positions_read=new_pos - pos))
         pos = new_pos
     pool.shutdown(wait=False)
     return seq[plen:plen + ngen]

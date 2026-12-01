@@ -2,35 +2,38 @@
 """Board smoke test of long-context mode (host-held KV, docs/long_context.md).
 
 The tiny BitNet-shaped model generates up to position 63 with its K/V on the
-host: every run waits for the host ('V 3'), which reads the finished
-positions' K/V back ('R'), loads the run's own program ('I') and streams each
-(layer, head)'s past K/V with the weights. The tokens must equal plain
-decoding with the on-board KV cache in the bit-exact simulator, and every K/V
-word read back must equal the simulator's (on a mismatch the first differing
-position, layer, head and word are printed).
+host: every run waits for the host ('V 3'), which loads the run's own program
+('I') and streams each (layer, head)'s past K/V with the weights, while the
+last run's finished positions are read back in the background ('Y', layer by
+layer). The tokens must equal plain decoding with the on-board KV cache in the
+bit-exact simulator, and every K/V word read back must equal the simulator's
+(on a mismatch the first differing position, layer, head and word are printed).
 
-  .venv/bin/python scripts/board/hostkv_smoke.py [half|none|both] [--repeat N]
+  .venv/bin/python scripts/board/hostkv_smoke.py [half|none|both] [--repeat N] [--sync]
      half: drafts of 2 right tokens + 1 wrong one; none: no drafts
      --repeat N: N board runs against one reference - a soak test. A marginal
      timing path that nextpnr does not report (multiplier paths are untimed)
      shows up here as occasional mismatches; `make board-soak` runs 10.
+     --sync: read back between runs instead ('R'), the chip idle meanwhile
 """
 import argparse
 import signal
 import struct
 import sys
-import threading
 import time
 
 import numpy as np
 
-from tllm import testing as g
-from tllm.compiler.bitnet import BitnetProgram, machine
-from tllm.compiler.common import image_to_array, pack_rows, quant_rows
-from tllm.host import kvstore
-from tllm.host.resident import Board as RBoard
-from tllm.host.stream import Board, StreamPlan, run_hostkv
-from tllm.iss.vpu import VpuRef
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # this repo's tllm, not an installed one
+
+from tllm import testing as g  # noqa: E402
+from tllm.compiler.bitnet import BitnetProgram, machine  # noqa: E402
+from tllm.compiler.common import image_to_array, pack_rows, quant_rows  # noqa: E402
+from tllm.host import kvstore  # noqa: E402
+from tllm.host.resident import Board as RBoard  # noqa: E402
+from tllm.host.stream import Board, StreamPlan, run_hostkv  # noqa: E402
+from tllm.iss.vpu import VpuRef  # noqa: E402
 
 S, KMAX = 64, 4
 PROMPT = [1, 7, 20, 5, 9, 33, 2, 41, 17, 8, 3]      # two prefill runs, then the run that ends the prompt
@@ -44,7 +47,7 @@ def build(model, **kw):
     return prog
 
 
-def board_run(model, mode, truth, sim):
+def board_run(model, mode, truth, sim, overlap=True):
     """One long-context run on the board; returns (ok, summary line). A chip
     that stops answering ends the process (SIGALRM) instead of hanging it."""
     signal.alarm(300)
@@ -66,7 +69,7 @@ def board_run(model, mode, truth, sim):
     assert b.p.read_exact(1, 1.0) == b"q"
     b.p.write(b"V\x03")
     assert b.p.read_exact(1, 1.0) == b"v"
-    threading.Thread(target=b.reader, daemon=True).start()
+    b.start_reader()
     ngen = S - len(PROMPT)
     b.p.write(b"G" + struct.pack("<HH", len(PROMPT), ngen) + struct.pack(f"<{len(PROMPT)}H", *PROMPT))
 
@@ -75,11 +78,10 @@ def board_run(model, mode, truth, sim):
     saved, kvstore.KVStore = kvstore.KVStore, Recording
     t0 = time.time()
     try:
-        out = run_hostkv(b, prog, plan, PROMPT, ngen, propose=propose, on_run=runs.append)
+        out = run_hostkv(b, prog, plan, PROMPT, ngen, propose=propose, on_run=runs.append, overlap=overlap)
     finally:
         kvstore.KVStore = saved
-        b.done = True
-        b.p.close()
+        b.close()
     dt = time.time() - t0
     ok = out == truth[len(PROMPT):len(PROMPT) + ngen]
     first = next((i for i, (x, y) in enumerate(zip(out, truth[len(PROMPT):])) if x != y), None)
@@ -97,15 +99,18 @@ def board_run(model, mode, truth, sim):
                            f"word {w}: board {A[q, L, H, w]:08x} sim {B[q, L, H, w]:08x}; differing (K/V, layer, "
                            f"head) there: {where}")
     ok = ok and not kv_diff
+    how = (f"in the background ({sum(r['readback_s'] for r in runs):.1f}s, the stream waited "
+           f"{sum(r['kv_wait_s'] for r in runs):.1f}s)" if overlap else f"({sum(r['readback_s'] for r in runs):.1f}s)")
     return ok, (f"drafts {mode}: {'MATCH' if ok else 'MISMATCH (first at token %s)' % first}; {len(out)} tokens "
                 f"to position {len(PROMPT) + len(out) - 1} in {len(runs)} runs; {nread} positions read back "
-                f"({sum(r['readback_s'] for r in runs):.1f}s); {dt:.1f}s{kv_diff}")
+                f"{how}; {dt:.1f}s{kv_diff}")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("mode", nargs="?", default="half", choices=["half", "none", "both"])
     ap.add_argument("--repeat", type=int, default=1, help="board runs (a soak test: rare faults show up)")
+    ap.add_argument("--sync", action="store_true", help="read back between runs ('R') instead of during them")
     a = ap.parse_args()
     model = g.tiny_model()
     ngen = S - len(PROMPT)
@@ -117,7 +122,7 @@ def main():
     fails = 0
     for i in range(a.repeat):
         for mode in modes:
-            ok, line = board_run(model, mode, truth, sim)
+            ok, line = board_run(model, mode, truth, sim, overlap=not a.sync)
             fails += not ok
             print(line, flush=True)
     if a.repeat * len(modes) > 1:

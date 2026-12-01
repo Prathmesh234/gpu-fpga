@@ -83,16 +83,16 @@ arithmetic picks " the" (docs/ablations/classifier.md).
 
 ## Regression results
 
-| test | tllm54h (54 MHz) | tllm67 (67.5 MHz) | tllm54 (54 MHz, multiplier fix, 16-entry state) | current: tllm54 / tllm_fast (54 / 72 MHz, scalar registers in LUT RAM, 67.5 KB/s replies) |
+| test | tllm54h (54 MHz) | tllm67 (67.5 MHz) | tllm54 (54 MHz, multiplier fix, 16-entry state) | current: tllm54 / tllm_fast (54 / 72 MHz, scalar registers in LUT RAM, 67.5 KB/s replies, background reads) |
 |------|------------------|-------------------|-------------------------------------------------|------------------------------------------------------------------------------------------|
 | stories260K, 40 tokens, `--check --vpu-ref` | 40/40 bit-exact, 406 tok/s | 40/40 bit-exact, 542 tok/s | 40/40 bit-exact, 406 tok/s | 40/40 bit-exact, 406 / 542 tok/s |
 | stories15M int4, `--check --vpu-ref` | 100/100, 24.2 tok/s | 40/40, 30.7 tok/s | (72 MHz chip: 100/100, 32.3 tok/s) | 72 MHz: 100/100, **32.3 tok/s** |
 | tiny streamed model, kmax 1 / kmax 3 | bit-exact | bit-exact | bit-exact | bit-exact |
 | speculative smoke: no / half-right / oracle drafts | bit-exact; 17 / 7 / 5 passes for 16 tokens | the same | the same; batches of 12 with oracle drafts: **2 passes** | the same |
 | ring readback (raw and base-3) | - | 1000 + 1000 words exact | exact | exact |
-| long context (tiny model to position 63) | - | - | bit-exact; soak 10/10 | bit-exact; soak 10/10 on both; readback 0.4 s instead of 0.7 |
+| long context (tiny model to position 63) | - | - | bit-exact; soak 10/10 | bit-exact; soak 10/10 on both, the K/V read back during the next run (`Y`); between runs (`R`): 0.4 s instead of 0.7 |
 | unit ops (`scripts/board/unit_ops.py`) | 28/28 | 28/28 on 5 seeds; scalar stress 80/80 | 28/28 | 28/28 |
-| utilisation | 84.8% of LUT positions, 114 MHz post-route | 85.0%, 117 MHz post-route | 84.9%, 119 MHz post-route | 79.5% / 79.4%, 116 / 118 MHz post-route |
+| utilisation | 84.8% of LUT positions, 114 MHz post-route | 85.0%, 117 MHz post-route | 84.9%, 119 MHz post-route | 79.8% / 79.6%, 122 MHz post-route |
 
 ## Clock: 54, 67.5 and 72 MHz
 

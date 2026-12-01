@@ -11,13 +11,15 @@
 //   'E'                          -> 'e'                        (alive check)
 //   'W' addr[3] n[3] data[4n]    write n SDRAM words (model load)
 //   'C' addr[3] n[3]             -> sum32[4] xor32[4] of the region
-//   'R' addr[3] n[3]             -> the n words (slow, debug)
+//   'R' addr[3] n[3]             -> the n words (raw bytes; nothing running)
+//   'Y' addr[3] n[3]             -> the n words in the background, as chunks
+//                                0xC000|m + 4m bytes between the messages of a run
 //   'I' n[2] ins[16n]            load IMEM[0..n)
 //   'Q' base[3] lg[1]            weight ring = 2^lg words at base (256-aligned) -> 'q'
 //   'T' mode[1] n[3] payload     append n words to the ring (mode 0: 4n raw bytes,
 //                                mode 1: 16n/5 base-3 ternary bytes -> T2 words)
 //   'V' on[1]                    speculative mode on/off -> 'v'
-//   'D' n[1] tok[2n]             drafts for the next token-emitting run (n <= 14)
+//   'D' n[1] tok[2n]             drafts for the next run (n <= 14)
 //   'F' 'X' 'J' 'K'                  microSD card (SD = 1): command frame, command, clock/width,
 //                                a segment from the card into the ring (host_if.sv, docs/microsd.md)
 //   'G' plen[2] ngen[2] tok[2*plen]   run; 16-bit messages back: token ids,

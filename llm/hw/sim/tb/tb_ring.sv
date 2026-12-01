@@ -19,6 +19,11 @@
 //                                       the ring (0xFFFD messages; -DSD_CARD:
 //                                       the chip has its card reader and a card
 //                                       model loaded from build/ring_t/card.hex)
+//   fffffa <n> <c> / c bytes / n bytes  send a c-byte background read ('Y')
+//                                       without waiting; its n data bytes arrive
+//                                       in 0xC000|m chunks between the messages
+//                                       and are checked against these
+//   fffff9 <n>                          wait until n 'Y' data bytes have arrived
 module tb;
   reg clk = 0; always #6.944 clk = ~clk;
   localparam integer BAUD = 8_000_000;
@@ -77,16 +82,26 @@ module tb;
   integer nkdone = 0, nkerr = 0; // card segments in the ring (0xFFFD), with CRC errors (0xFFFC)
   integer raw_mode = 0;         // an 'R' reply is arriving: raw bytes, not messages
   reg [15:0] toks [0:255];
+  // 'Y' data: chunks (0xC000|m, then 4m bytes) between the messages
+  reg [7:0] ydat [0:65535]; reg [7:0] yexp [0:65535];
+  integer nyd = 0, nyexp = 0, ychunk = 0, nychunks = 0;
   always @(nrb) begin
-    while (!raw_mode && mi + 1 < nrb) begin
-      if ({rb[mi+1], rb[mi]} == 16'hFFFF) done_flag = 1;
-      else if ({rb[mi+1], rb[mi]} == 16'hFFFE) nmark = nmark + 1;   // end of a speculative run
-      else if ({rb[mi+1], rb[mi]} == 16'hFFFD) nkdone = nkdone + 1;
-      else if ({rb[mi+1], rb[mi]} == 16'hFFFC) begin nkdone = nkdone + 1; nkerr = nkerr + 1; end
-      else if (rb[mi+1][7]) credit_k = {rb[mi+1][5:0], rb[mi]};
-      else begin toks[ntok] = {rb[mi+1], rb[mi]}; ntok = ntok + 1;
-                 $display("[%0t] token %0d = %0d", $time, ntok, {rb[mi+1], rb[mi]}); $fflush; end
-      mi = mi + 2;
+    while (!raw_mode && ((ychunk > 0 && mi < nrb) || (ychunk == 0 && mi + 1 < nrb))) begin
+      if (ychunk > 0) begin
+        ydat[nyd] = rb[mi]; nyd = nyd + 1; ychunk = ychunk - 1; mi = mi + 1;
+      end else begin
+        if ({rb[mi+1], rb[mi]} == 16'hFFFF) done_flag = 1;
+        else if ({rb[mi+1], rb[mi]} == 16'hFFFE) nmark = nmark + 1;   // end of a speculative run
+        else if ({rb[mi+1], rb[mi]} == 16'hFFFD) nkdone = nkdone + 1;
+        else if ({rb[mi+1], rb[mi]} == 16'hFFFC) begin nkdone = nkdone + 1; nkerr = nkerr + 1; end
+        else if (rb[mi+1] == 8'hC0 && rb[mi] >= 1 && rb[mi] <= 64) begin   // a 'Y' chunk follows
+          ychunk = 4 * rb[mi]; nychunks = nychunks + 1;
+        end
+        else if (rb[mi+1][7]) credit_k = {rb[mi+1][5:0], rb[mi]};
+        else begin toks[ntok] = {rb[mi+1], rb[mi]}; ntok = ntok + 1;
+                   $display("[%0t] token %0d = %0d", $time, ntok, {rb[mi+1], rb[mi]}); $fflush; end
+        mi = mi + 2;
+      end
     end
   end
 
@@ -125,6 +140,18 @@ module tb;
         wait (nmark >= len);
         continue;
       end
+      if (nwords == 24'hfffffa) begin
+        // a background read: send it, keep the expected bytes, go on
+        rc = $fscanf(fd, "%h", clen);
+        for (k = 0; k < clen; k = k + 1) begin rc = $fscanf(fd, "%h", b); sendb(b[7:0]); end
+        for (k = 0; k < len; k = k + 1) begin rc = $fscanf(fd, "%h", b); yexp[nyexp + k] = b[7:0]; end
+        nyexp = nyexp + len; nreads = nreads + 1;
+        continue;
+      end
+      if (nwords == 24'hfffff9) begin
+        wait (nyd >= len);
+        continue;
+      end
       if (nwords == 24'hfffffd) begin
         // a read: every message so far parsed, then the reply bytes are raw
         rc = $fscanf(fd, "%h", clen);
@@ -158,6 +185,14 @@ module tb;
     for (k = 0; k < ngen; k = k + 1) if (toks[k] !== expv[1+k]) begin
       err = err + 1; $display("token %0d: got %0d exp %0d", k, toks[k], expv[1+k]);
     end
+    if (nyexp > 0 || nyd > 0) begin
+      for (k = 0; k < nyexp; k = k + 1) if (ydat[k] !== yexp[k]) begin
+        if (rd_err < 8) $display("Y byte %0d: got %02x exp %02x", k, ydat[k], yexp[k]);
+        rd_err = rd_err + 1;
+      end
+      if (nyd != nyexp) begin $display("Y: %0d data bytes, expected %0d", nyd, nyexp); rd_err = rd_err + 1; end
+      $display("Y: %0d bytes in %0d chunks, interleaved with the run's messages", nyd, nychunks);
+    end
     $display("%0d tokens, %0d errors, last credit %0d, sdram model errs %0d; %0d reads, %0d wrong bytes",
              ntok, err, credit_k, mem.errors, nreads, rd_err);
 `ifdef SD_CARD
@@ -179,10 +214,31 @@ module tb;
     $display("TIMEOUT: ctrl st %0d pc %0d unit %0d pos %0d; ring written %0d read %0d; sent %0d credit %0d; mxu busy %0d dma st %0d",
       dut.u_ctrl.st, dut.u_ctrl.pc, dut.u_ctrl.unit, dut.u_ctrl.pos, dut.ring_written, dut.ring_read,
       sent_words, credit_k, dut.u_mxu.busy, dut.u_dma.st);
+    dump_state;
+    $finish; end
+  task dump_state; begin
     $display("  host_if: hs %0d w_left %0d w_reserved %0d wf_cnt %0d w_issued %0d sd_valid %0d tmode %0d left %0d",
       dut.u_host.hs, dut.u_host.w_left, dut.u_host.w_reserved, dut.u_host.wf_cnt, dut.u_host.w_issued,
       dut.u_host.sd_valid, dut.u_host.tmode, dut.u_host.left);
-    $finish; end
+    $display("  reads: y_on %0d y_cb %0d rd_wait %0d r_get %0d rep_n %0d msg_hi_pend %0d mq_qv %0d; Y bytes %0d of %0d sent, %0d chunks; reply bytes %0d parsed %0d",
+      dut.u_host.y_on, dut.u_host.y_cb, dut.u_host.rd_wait, dut.u_host.r_get, dut.u_host.rep_n,
+      dut.u_host.msg_hi_pend, dut.u_host.mq_qv, nyd, nyexp, nychunks, nrb, mi);
+  end endtask
+  // a stall: for 5 ms nothing moves - no ring words written or consumed, no
+  // reply, the controller on the same instruction (a long batch computes for
+  // milliseconds while the host waits for credits: its ring reads move)
+  integer st_w = -1, st_r = -1, st_n = -1, st_pc = -1, st_t = 0;
+  always #(1000000.0) begin
+    if (dut.ring_written == st_w && dut.ring_read == st_r && nrb == st_n && dut.u_ctrl.pc == st_pc) begin
+      st_t = st_t + 1;
+      if (st_t == 5) begin
+        $display("STALL at %0t: ctrl st %0d pc %0d pos %0d; ring written %0d read %0d; sent %0d credit %0d",
+          $time, dut.u_ctrl.st, dut.u_ctrl.pc, dut.u_ctrl.pos, dut.ring_written, dut.ring_read, sent_words, credit_k);
+        dump_state; $display("FAIL"); $finish;
+      end
+    end else st_t = 0;
+    st_w = dut.ring_written; st_r = dut.ring_read; st_n = nrb; st_pc = dut.u_ctrl.pc;
+  end
   initial forever begin #(2000000.0);
     $display("[%0t] pc %0d unit %0d pos %0d written %0d read %0d sent %0d", $time, dut.u_ctrl.pc, dut.u_ctrl.unit,
       dut.u_ctrl.pos, dut.ring_written, dut.ring_read, sent_words); $fflush; end

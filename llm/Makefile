@@ -27,19 +27,19 @@ SIM       := build/sim
 .NOTPARALLEL:
 .PHONY: help test test-quick test-python lint test-rtl rtl-units rtl-system bitstream-fast flash-fast bitstream-sd flash-sd \
         sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd sim-sd sim-card \
-        sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv \
+        sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv sim-hostkv-y \
         isa dsp-check bitstream flash board-test board-soak qualify
 
 help:
 	@grep -E '^#   make' Makefile | sed 's/^#   //'
 	@echo; echo "RTL tests: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-fp32 sim-vpu sim-baudmeter sim-hostrd"
-	@echo "           sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv"
+	@echo "           sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv sim-hostkv-y"
 
 test: test-python test-rtl
 test-quick: test-python rtl-units
 test-rtl: rtl-units rtl-system
 rtl-units: sim-fifo sim-tern sim-mxu sim-mxu-fp sim-baudmeter sim-hostrd sim-sd sim-fp32 sim-vpu
-rtl-system: sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv sim-card
+rtl-system: sim-resident sim-streamed sim-prefill sim-spec sim-spec-split sim-spec-wide sim-hostkv sim-hostkv-y sim-card
 
 test-python:
 	$(PY) -m pytest -q
@@ -124,6 +124,10 @@ sim-hostkv:                       # long-context mode: host-held KV, a program p
 	$(PY) hw/sim/vectors/gen_hostkv_test.py 10
 	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=400000 -DRING_LG=13 -DRAWB=2,hostkv)
 
+sim-hostkv-y:                     # the same, each run's K/V read back ('Y') during the next run
+	$(PY) hw/sim/vectors/gen_hostkv_test.py 10 --overlap
+	$(call rtl_test,tb_ring,$(CHIP) $(SDRAM),-DTIMEOUT_US=400000 -DRING_LG=13 -DRAWB=2,hostkv_y)
+
 # ---- generated sources, bitstream, board
 isa:                              # regenerate hw/rtl/include/isa_fields.svh from tllm/isa.py
 	$(PY) -m tllm.isa
@@ -145,9 +149,8 @@ bitstream:
 # The fast chip for resident models: 72 MHz (+33%; the SDRAM's limit) or 67.5
 # (+25%). Above 54 MHz most placements fail on the board although nextpnr
 # passes them (docs/bringup.md), so a fast build is used only after make
-# qualify. SEED=2 at 72 MHz is the placement of this netlist that passed it
-# (seed 1 failed one long-context run); another clock or seed must be
-# qualified first.
+# qualify. SEED=2 at 72 MHz is the placement of this netlist that passed it;
+# another clock or seed must be qualified first.
 FAST_MHZ ?= 72
 FAST_SEED ?= 2
 FAST_PLL := $(if $(filter 67,$(FAST_MHZ)),67,$(FAST_MHZ))

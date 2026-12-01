@@ -25,9 +25,13 @@ that does not fit on the board.
                                                     attention over positions 0..P+k
    o_proj, FFN ...                 'T'  -->     ...
                                        <--    tokens, 0xFFFE (every run, prefill runs too)
- read slot k's KV store for each
- finished position                 'R'  -->
-                                       <--    nl x nh x [K row][V row]
+
+ meanwhile, on another thread: the last run's finished positions, layer by layer
+   per layer L, per finished position:
+     slot k's layer-L K/V          'Y'  -->
+                                       <--    0xC000|m chunks: nh x [K row][V row],
+                                              between the run's credits
+   (the stream sends (L, 0)'s past K/V block only once layer L is back)
 ```
 
 - **Working block.** One SDRAM block, reused for every (layer, head), laid
@@ -43,14 +47,20 @@ that does not fit on the board.
   copies it in through SCRATCH before the head's position loop.
 - **KV store.** Each batch slot gets, after its X/h/o/... vectors, the K row
   and V row of every (layer, head) - 43,264 words for the 3B. After a run the
-  host reads it with `R` for every position that is now final: prefill
-  positions, the current token and the accepted drafts.
+  host reads it for every position that is now final (prefill positions, the
+  current token and the accepted drafts) with `Y`, in the background of the
+  next run: per layer, then per position (1,664 words, ~0.1 s each for the
+  3B). A layer's reads must arrive before the next run streams that layer's
+  first past K/V block - the block contains them - and the chip overwrites a
+  slot's layer-L K/V only after it has received that block, so the reads
+  never race the run (`tllm.host.stream.run_hostkv`; `overlap=False` reads
+  with `R` between the runs instead).
 - **A program per run.** The working block's layout depends on P, so the
   host compiles `BitnetProgram.program_for(P)` and writes it while the chip
   waits (`I`). The controller fetches nothing in its wait states and starts
   the next run at instruction 0, so this is safe without any interlock.
 
-## The one hardware change
+## The hardware changes
 
 `V 3` (host_if: bit 1 with bit 0): the controller also waits for `D` before
 every *prefill* run and sends 0xFFFE at the end of it (`ctrl.sv`: the
@@ -59,11 +69,17 @@ so consecutive prefill runs gave the host no point to load a program or read
 K/V. Everything else - copies, KV-store writes, attention - is existing
 instructions. `V 1` and `V 0` behave as before.
 
+`Y` (host_if): a read that runs in the background. `R` blocks host_if's
+command parser and sends raw bytes, so it only works between runs; `Y`
+returns at once, and one engine shared with `R` fetches a word at a time and
+sends it inside framed chunks (0xC000 | m, then 4m bytes) between the run's
+messages, while `T` payload keeps flowing into the ring.
+
 ## Costs (BitNet 3B, kmax 8)
 
 | | per | 3B |
 |---|---|---|
-| KV readback | final position | 173 KB at the bridge's 54 KB/s FPGA -> host limit: ~3.2 s |
+| KV readback | final position | 173 KB at 67.5 KB/s (the bridge forwards at most ~80 KB/s): 2.6 s, during the next run; the stream waits only for layer 0 (~0.1 s per position) |
 | past K/V in the stream | run starting at P | 0.177 MB x P: +5 s at P = 32, +14 s at 100, +34 s at 248, +137 s at 1016 (a pass is ~549 s) |
 | program upload | run | ~3.4 KB: milliseconds |
 | SDRAM | - | working block for S positions + 8 slots of 64,734 words; the ring stays 1 M words |
@@ -106,6 +122,7 @@ docs/ablations/tokens_per_pass.md.
 |------|------|
 | `tests/test_hostkv.py` | the tiny model at 64 positions: host-KV mode gives exactly the tokens of the on-board cache, with and without partially accepted drafts; a corrupted block changes them; the block layout |
 | `make sim-hostkv` | full-chip RTL with the host's whole conversation (`V 3`, `I` per run, 18 readbacks checked byte for byte against the simulator) |
+| `make sim-hostkv-y` | the same with the readback in the background (`Y`): 25 reads interleaved with the next run's stream, whole slots (two chunks) and single layers, each layer's reads awaited before its first past K/V block |
 | `scripts/board/hostkv_smoke.py both` | the same protocol on the board, to position 63: the tokens against plain decoding with the on-board cache, every K/V word read back against the simulator |
 | `make board-soak` | 10 such runs, to qualify a bitstream: they caught a 67.5 MHz placement (seed 3) that corrupted ~25% of runs while passing every other test (docs/bringup.md) |
 | `scripts/run_streamed.py ... --hostkv` vs `scripts/reference/run_bitnet.py ... --hostkv` | the 3B past 32 positions: 60/60 tokens equal, to position 66 |

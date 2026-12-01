@@ -38,6 +38,7 @@ is how a placement-dependent board fault was ruled out as an RTL bug
 | `sim-sd` | `tb/tb_sd.sv` | (in the testbench) | the microSD reader against `models/sd_card_model.sv`: setup, 1/4-bit reads, clock stop, a CRC error caught |
 | `sim-card` | `tb/tb_ring.sv` (`-DSD_CARD`) | `vectors/gen_card_test.py` | the whole chip with the card model: every constant segment read from the card (`F` + `K`), tokens bit-exact |
 | `sim-hostkv` | `tb/tb_ring.sv` | `vectors/gen_hostkv_test.py` | long-context mode: `V 3`, a program per run (`I`), 18 K/V readbacks (`R`) checked byte for byte, past K/V streamed per head, drafts 2 right + 1 wrong |
+| `sim-hostkv-y` | `tb/tb_ring.sv` | `gen_hostkv_test.py --overlap` | the same with each run's readback in the background of the next run (`Y`): 25 reads, framed chunks parsed between the credits, checked byte for byte; a layer's past K/V block only after its reads |
 
 Layout:
 

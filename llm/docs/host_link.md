@@ -43,19 +43,20 @@ including while the chip runs (weights and drafts arrive during generation).
 | `E` | | reply `e` (alive check) |
 | `W` | addr[3] n[3] data[4n] | write n words to SDRAM (model upload) |
 | `C` | addr[3] n[3] | reply sum32[4] xor32[4] of the region (upload checksum) |
-| `R` | addr[3] n[3] | reply the n words (tests; long-context mode's K/V readback) |
+| `R` | addr[3] n[3] | reply the n words as raw bytes (tests, uploads; nothing running) |
+| `Y` | addr[3] n[3] | the n words in the background: the command returns at once and the words follow as `0xC000 \| m` chunks between the messages, while the chip runs and the stream goes on (long-context mode's K/V readback); one read at a time |
 | `I` | n[2] instructions[16n] | load IMEM[0..n) (written in 32-bit lanes) |
 | `Q` | base[3] lg[1] | the weight ring is 2^lg words at base (256-aligned); reply `q` |
 | `T` | mode[1] n[3] payload | append n words to the ring: mode 0 = 4n raw bytes; mode 1 = 16n/5 base-3 bytes (5 trits per byte), unpacked to ternary words |
 | `V` | mode[1] | bit 0: speculative mode on/off; bit 1 (with bit 0, `V 3`): also wait for `D` before every prefill run and end it with 0xFFFE (long-context mode); reply `v` |
-| `D` | n[1] tokens[2n] | drafts (n <= 7) for the next token-emitting run |
+| `D` | n[1] tokens[2n] | drafts (n <= 14) for the next run |
 | `G` | plen[2] ngen[2] tokens[2 plen] | start: the prompt, then generate ngen tokens |
 | `S` | | reply 16 bytes of cycle counters: total, (0), MXU, (0) |
 | `F` `X` `J` `K` | | microSD card, chips built with `SD = 1` (docs/microsd.md): a command frame, send it (reply: the response), clock / data lines, a ring segment read from the card |
 
 ## Messages (FPGA -> host)
 
-16-bit little-endian words, at most one byte per 1000 clocks:
+16-bit little-endian words, at 67.5 KB/s (`TX_GAP`: one byte per 800 clocks at 54 MHz):
 
 | value | meaning |
 |-------|---------|
@@ -63,11 +64,14 @@ including while the chip runs (weights and drafts arrive during generation).
 | 0x8000 \| k | ring credit: the chip has consumed k * 4096 ring words (k mod 2^14) |
 | 0xFFFE | end of one run's tokens (speculative mode; with `V 3` also the end of every prefill run) |
 | 0xFFFD / 0xFFFC | a card segment (`K`) is in the ring / ... with a CRC error (`SD = 1`) |
+| 0xC000 \| m | `Y` data: m (1..64) words follow as 4m raw bytes; no other message is sent inside the chunk (at most 3.8 ms) |
 | 0xFFFF | end of generation |
 
 Command replies (`e`, `q`, `v`, checksums, stats, `R` data) are raw bytes;
 the host only issues those while nothing is running or the chip waits between
-runs (after 0xFFFE, for `D`), when no messages are in flight.
+runs (after 0xFFFE, for `D`), when no messages are in flight - and not while a
+`Y` is in progress. `Y` is the one read that may run alongside a pass: its
+words are framed, so the reader thread tells them from tokens and credits.
 
 ## Flow control and run protocol
 
@@ -92,11 +96,14 @@ A reader thread collects tokens, credits and run markers while the main
 thread streams.
 
 **Long context** (`--hostkv`, docs/long_context.md): `V 3`, and between any
-two runs: wait for 0xFFFE, read the K/V of the positions the run finished
-from their slots with `R` (the reader thread hands the raw reply over), load
-the next run's program with `I`, then `D` (empty for a prefill run) and the
-run's stream, which carries each (layer, head)'s past K/V block before that
-head's QKV rows (`tllm.host.stream.run_hostkv`).
+two runs: wait for 0xFFFE, load the next run's program with `I`, then `D`
+(empty for a prefill run) and the run's stream, which carries each (layer,
+head)'s past K/V block before that head's QKV rows
+(`tllm.host.stream.run_hostkv`). The K/V of the positions the run finished
+is read from their slots with `Y` on another thread, layer by layer, during
+the next run; the stream sends a layer's first past K/V block only once that
+layer is back, so every read also ends before the run overwrites its slot.
+(`overlap=False`: with `R` between the runs, as before `Y` existed.)
 
 ## microSD slot
 

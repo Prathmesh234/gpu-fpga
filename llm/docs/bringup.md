@@ -89,8 +89,9 @@ Facts about the Tang Nano 20K and the open-source flow that cost time to find.
   the board (seed 5 only in the long-context runs, the most sensitive test),
   seed 2 did not place. With the scalar registers in LUT RAM (79.4%,
   docs/ablations/area.md): seed 2 qualified, seed 1 failed one of the
-  long-context runs (a wrong K at position 39). Over all netlists 12 of 17
-  placements tried above 54 MHz have failed. The board tests stop on a
+  long-context runs (a wrong K at position 39). With the background read
+  engine (`Y`, 79.6%): seed 2 qualified, the first one tried. Over all
+  netlists 12 of 18 placements tried above 54 MHz have failed. The board tests stop on a
   watchdog, so a chip that stops answering fails `make qualify` instead of
   hanging it.
 - Placement, not timing, is the binding limit: nextpnr finds no legal
