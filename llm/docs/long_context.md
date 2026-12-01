@@ -108,13 +108,16 @@ in 13 weight passes, 7381 s: **123 s per token**, on the 54 MHz chip. (The
 repetition is greedy decoding's own; the reference repeats identically.)
 With batches of up to 12 and prompt lookup where it agrees with xl's drafts
 (`--kmax 12 --lookup`): the same 60 tokens in 9 passes, 5148 s, **86 s per
-token**, again all equal to the simulator's.
+token**, again all equal to the simulator's. With the readback in the
+background (`Y`) and replies at 67.5 KB/s: the same 60 tokens and passes in
+**5014 s, 84 s per token**.
 
-What the host-held cache cost: 197 s of K/V readback (2.7%; 3.2 s per final
-position) and the past K/V in the stream, which grew each pass from 0 to
-12.2 MB at position 61 (~1% over the run). The draft model works during the
-readback, so its ~7 s per pass is hidden. Pass by pass:
-docs/ablations/tokens_per_pass.md.
+What the host-held cache costs: the past K/V in the stream, which grows each
+pass from 0 to 12.2 MB at position 61 (~1% over the run). The readback
+(3.2 s per final position at first, 197 s of the 5148 s run) now runs during
+the next pass: 3-58 s per pass in that run, and the stream never waited for
+it. The draft model's ~5-11 s per pass, which used to hide in the readback,
+is now between the passes. Pass by pass: docs/ablations/tokens_per_pass.md.
 
 ## Verification
 

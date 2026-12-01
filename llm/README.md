@@ -3,7 +3,7 @@
 TLLM is an LLM inference chip, designed from scratch in SystemVerilog, for the
 Sipeed Tang Nano 20K (Gowin GW2AR-18C: 20k LUTs, 46 block RAMs, 8 MB SDRAM).
 It runs **BitNet b1.58 3B** - 3.3 billion parameters - bit-exact against its
-reference model, at **86 s per token** on this 60-token answer (9 weight
+reference model, at **84 s per token** on this 60-token answer (9 weight
 passes; a story, where drafts are guessed less often, takes ~240 s per token):
 
 > The capital of France is **Paris. It is the largest city in France and the

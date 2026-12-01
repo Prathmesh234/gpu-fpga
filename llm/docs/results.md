@@ -57,7 +57,9 @@ weights (docs/long_context.md). 60/60 tokens equal the simulator's, 13 passes,
 With batches of up to 12 and drafts from xl, replaced by prompt lookup
 where the two agree (`--kmax 12 --lookup`, the 54 MHz chip), the same 60
 tokens took **9 passes, 5148 s = 86 s/token** - all 60 equal to the
-simulator's again (docs/ablations/tokens_per_pass.md).
+simulator's again (docs/ablations/tokens_per_pass.md). With the K/V read
+back during the next pass (`Y`, docs/long_context.md): the same 60 tokens
+and passes in **5014 s = 84 s/token**.
 
 ## History of the 3B
 
@@ -68,6 +70,7 @@ simulator's again (docs/ablations/tokens_per_pass.md).
 | | + speculative verification with BitNet-xl drafts, drafts in the prompt-finishing run, GPTQ + split classifier | **137 s** |
 | evening | the KV cache in the host's RAM (docs/long_context.md): 60 tokens to position 66 instead of ~25 | **123 s** (more 8-token passes on the longer, repetitive text) |
 | night | batches of up to 12 positions (16-entry per-position state) and prompt lookup where it agrees with xl: 9 passes instead of 13 for the same 60 tokens | **86 s** |
+| Nov 30 | the K/V read back during the next pass (`Y`), replies at 67.5 KB/s | **84 s** |
 
 ## BitNet-large (0.7B)
 

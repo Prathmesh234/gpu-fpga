@@ -131,6 +131,23 @@ predicted.
 | 9 | 54-65 | all 11 + 1 (12; 11 needed) | 555 + 0 |
 
 60 tokens in 9 passes (6.7 per pass) instead of 13, 5148 s instead of 7381 s.
+
+The same run with the K/V read back during the next pass (`Y`, the chip with
+the background read engine, 54 MHz): the same tokens in the same passes,
+**5014 s**. Seconds = the pass (its stream and, before it, the draft model);
+the previous pass's readback ran inside it and the stream never waited:
+
+| pass | chip emitted | seconds | readback inside it |
+|------|--------------|---------|--------------------|
+| 1 | 2 | 551 | - |
+| 2 | 10 | 557 | 28 s |
+| 3 | 4 | 559 | 43 s |
+| 4 | 4 | 555 | 16 s |
+| 5 | 4 | 557 | 15 s |
+| 6 | 12 | 557 | 16 s |
+| 7 | 1 | 559 | 58 s |
+| 8 | 12 | 559 | 3 s |
+| 9 | 12 | 560 | 58 s |
 Reading back up to 12 positions costs up to 39 s (7% of a pass) - the
 host-held cache's price for big batches.
 
