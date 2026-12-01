@@ -17,9 +17,11 @@ import time
 
 import numpy as np
 
-from tllm import paths
-from tllm.models import bitnet
-from tllm.models.classifier import hidden_states
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # this repo's tllm, not an installed one
+
+from tllm import paths  # noqa: E402
+from tllm.models import bitnet  # noqa: E402
+from tllm.models.classifier import hidden_states  # noqa: E402
 
 BUILD = paths.BUILD      # hidden-state caches (shared with studies/classifier_quant.py)
 

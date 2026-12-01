@@ -17,7 +17,9 @@ import sys
 
 import numpy as np
 
-from tllm.models import llama2c
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # this repo's tllm, not an installed one
+
+from tllm.models import llama2c  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(llama2c.CACHE, "llama2.c")

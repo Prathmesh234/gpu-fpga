@@ -14,12 +14,15 @@ import time
 
 import numpy as np
 
-from tllm import testing as g
-from tllm.compiler.bitnet import BitnetProgram, machine
-from tllm.compiler.common import quant_rows, pack_rows, image_to_array
-from tllm.iss.vpu import VpuRef
-from tllm.host.stream import StreamPlan, Board
-from tllm.host.resident import Board as RBoard
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # this repo's tllm, not an installed one
+
+from tllm import testing as g  # noqa: E402
+from tllm.compiler.bitnet import BitnetProgram, machine  # noqa: E402
+from tllm.compiler.common import quant_rows, pack_rows, image_to_array  # noqa: E402
+from tllm.iss.vpu import VpuRef  # noqa: E402
+from tllm.host.stream import StreamPlan, Board  # noqa: E402
+from tllm.host.resident import Board as RBoard  # noqa: E402
 
 
 def main():

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Probe the Tang Nano 20K microSD slot through hw/bringup/spibridge_top.sv (SD SPI mode)."""
 import struct, sys, time
-from tllm.host.usb import UsbPort
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # this repo's tllm, not an installed one
+
+from tllm.host.usb import UsbPort  # noqa: E402
 
 p = UsbPort(8_000_000)
 def cmd(c, n=0):

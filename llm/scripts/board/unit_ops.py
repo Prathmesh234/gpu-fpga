@@ -17,11 +17,14 @@ import sys
 
 import numpy as np
 
-from tllm import isa
-from tllm.compiler.common import pack_rows
-from tllm.host.resident import Board
-from tllm.iss.machine import Machine
-from tllm.iss.vpu import VpuRef
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # this repo's tllm, not an installed one
+
+from tllm import isa  # noqa: E402
+from tllm.compiler.common import pack_rows  # noqa: E402
+from tllm.host.resident import Board  # noqa: E402
+from tllm.iss.machine import Machine  # noqa: E402
+from tllm.iss.vpu import VpuRef  # noqa: E402
 
 # SDRAM word addresses used by the tests
 IN_A, IN_B, IN_M, OUT = 0x01000, 0x03000, 0x08000, 0x40000

@@ -2,7 +2,10 @@
 """SDRAM self-test against llm/hw/bringup/memtest_top.sv over the 8 Mbaud libusb link.
   .venv/bin/python scripts/bringup/memtest.py [pages=8192] [mode=0] [seed] [mhz=72]"""
 import struct, sys
-from tllm.host.usb import UsbPort
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # this repo's tllm, not an installed one
+
+from tllm.host.usb import UsbPort  # noqa: E402
 
 def run(p, pages, mode, seed, mhz):
     p.write(b"T" + struct.pack("<BIH", mode, seed if mode == 0 else 0, pages))

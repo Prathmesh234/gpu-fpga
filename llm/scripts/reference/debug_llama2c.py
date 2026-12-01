@@ -5,9 +5,12 @@ import sys
 
 import numpy as np
 
-from tllm import isa
-from tllm.compiler.llama2c import build_machine
-from tllm.arith.fp32ops import to_f
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # this repo's tllm, not an installed one
+
+from tllm import isa  # noqa: E402
+from tllm.compiler.llama2c import build_machine  # noqa: E402
+from tllm.arith.fp32ops import to_f  # noqa: E402
 model = sys.argv[1]
 m, cfg, w, meta = build_machine(model, isa.FMT_I8, isa.FMT_I8, None)
 dim, hs, nh, nkv, hid = cfg["dim"], cfg["head_size"], cfg["n_heads"], cfg["n_kv_heads"], cfg["hidden"]

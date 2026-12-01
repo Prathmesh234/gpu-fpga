@@ -23,7 +23,9 @@ import sys
 
 import numpy as np
 
-from tllm.models import bitnet
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # this repo's tllm, not an installed one
+
+from tllm.models import bitnet  # noqa: E402
 
 
 def entropy(p):

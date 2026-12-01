@@ -6,12 +6,15 @@ With the options scripts/run_streamed.py was given (and --vpu ref, the bit-exact
 VPU model) the TLLM tokens are exactly what the board must produce.
 --hostkv: long-context mode, the KV cache on the host (docs/long_context.md)."""
 import sys, time
-from tllm import isa
-from tllm.compiler.bitnet import BitnetProgram, machine
-from tllm.host.kvstore import SimHost
-from tllm.iss.vpu_fast import VpuNp
-from tllm.models import bitnet
-from tllm.models.quant import WeightQuant
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # this repo's tllm, not an installed one
+
+from tllm import isa  # noqa: E402
+from tllm.compiler.bitnet import BitnetProgram, machine  # noqa: E402
+from tllm.host.kvstore import SimHost  # noqa: E402
+from tllm.iss.vpu_fast import VpuNp  # noqa: E402
+from tllm.models import bitnet  # noqa: E402
+from tllm.models.quant import WeightQuant  # noqa: E402
 
 a = sys.argv[1:]
 which = a[0] if a else "large"

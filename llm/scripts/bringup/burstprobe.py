@@ -3,7 +3,9 @@
 import os
 import sys
 
-from tllm.host.serialport import Port
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # this repo's tllm, not an installed one
+
+from tllm.host.serialport import Port  # noqa: E402
 baud = int(sys.argv[1]); p = Port(baud)
 for s in [64, 128, 256, 512, 1024, 2048, 4096, 8192]:
     ok = 0

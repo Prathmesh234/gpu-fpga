@@ -16,8 +16,11 @@ import time
 
 import numpy as np
 
-from tllm.host.resident import Board
-from tllm.host.stream import t2_to_base3
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # this repo's tllm, not an installed one
+
+from tllm.host.resident import Board  # noqa: E402
+from tllm.host.stream import t2_to_base3  # noqa: E402
 
 RING_BASE = 0x100000          # word address, 256-aligned (the upper half of the SDRAM)
 RING_LG = 12                  # 4096-word ring

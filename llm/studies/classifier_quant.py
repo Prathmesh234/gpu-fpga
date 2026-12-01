@@ -26,10 +26,12 @@ import time
 
 import numpy as np
 
-from tllm import paths
-from tllm.models import bitnet
-from tllm.models.classifier import calib_docs, gptq_rows, hidden_states, int_rows, rows_absmax, rows_mse
-from tllm.models.quant import quantize_act
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # this repo's tllm, not an installed one
+
+from tllm import paths  # noqa: E402
+from tllm.models import bitnet  # noqa: E402
+from tllm.models.classifier import calib_docs, gptq_rows, hidden_states, int_rows, rows_absmax, rows_mse  # noqa: E402
+from tllm.models.quant import quantize_act  # noqa: E402
 
 BYTES = {"int8": 1.0, "int4": 0.5}
 

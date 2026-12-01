@@ -19,12 +19,16 @@ Shapes come from the checkpoint headers / config.json, so no weights are needed.
 
     .venv/bin/python studies/model_sizes.py [--fp16-scales]
 """
-from tllm import paths
-import json
 import os
-import struct
 import sys
-from dataclasses import dataclass
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # this repo's tllm, not an installed one
+
+from tllm import paths  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import struct  # noqa: E402
+import sys  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
 
 CACHE = paths.CACHE      # downloads (checkpoints, tokenizers, datasets): tllm/paths.py
 SDRAM = 8 * 1024 * 1024

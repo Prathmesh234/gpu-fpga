@@ -21,9 +21,12 @@ import os
 
 import numpy as np
 
-from tllm.models import eval_ppl
-from tllm.models import llama2c
-import model_sizes as sizes
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # this repo's tllm, not an installed one
+
+from tllm.models import eval_ppl  # noqa: E402
+from tllm.models import llama2c  # noqa: E402
+import model_sizes as sizes  # noqa: E402
 
 TRAIN = os.path.join(llama2c.CACHE, "tinystories", "data",
                      "train-00000-of-00004-2d5a1467fff1081b.parquet")

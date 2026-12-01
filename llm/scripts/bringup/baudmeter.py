@@ -10,7 +10,11 @@ firmware, so this tries those encodings too.
 import struct
 import time
 
-from tllm.host.usb import UsbPort, PORT_IDX
+import os
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # this repo's tllm, not an installed one
+
+from tllm.host.usb import UsbPort, PORT_IDX  # noqa: E402
 
 FRAC_CODE = [0, 3, 2, 4, 1, 5, 6, 7]
 CLK = 108e6

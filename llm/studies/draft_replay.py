@@ -13,8 +13,12 @@ and BitNet-xl it reproduces the board's pass counts (13 and 11).
 """
 import argparse
 
-from tllm.host.stream import DraftModel, lookup_drafts, with_lookup
-from tllm.models import bitnet
+import os
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # this repo's tllm, not an installed one
+
+from tllm.host.stream import DraftModel, lookup_drafts, with_lookup  # noqa: E402
+from tllm.models import bitnet  # noqa: E402
 
 # the 3B's tokens on the board (docs/results.md, docs/long_context.md)
 CASES = {

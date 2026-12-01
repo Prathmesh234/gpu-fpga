@@ -23,12 +23,14 @@ import sys
 
 import numpy as np
 
-from tllm import isa, paths
-from tllm.compiler.common import image_to_array
-from tllm.compiler.llama2c import compile_model, get_vpu, load_llama2c
-from tllm.host.resident import Board
-from tllm.iss.machine import Machine
-from tllm.models import llama2c
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # this repo's tllm, not an installed one
+
+from tllm import isa, paths  # noqa: E402
+from tllm.compiler.common import image_to_array  # noqa: E402
+from tllm.compiler.llama2c import compile_model, get_vpu, load_llama2c  # noqa: E402
+from tllm.host.resident import Board  # noqa: E402
+from tllm.iss.machine import Machine  # noqa: E402
+from tllm.models import llama2c  # noqa: E402
 
 
 def main():

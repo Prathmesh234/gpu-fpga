@@ -7,8 +7,11 @@ import sys
 import time
 
 
-from tllm import isa
-from tllm.compiler.llama2c import build_machine
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # this repo's tllm, not an installed one
+
+from tllm import isa  # noqa: E402
+from tllm.compiler.llama2c import build_machine  # noqa: E402
 
 if __name__ == "__main__":
     a = sys.argv[1:]

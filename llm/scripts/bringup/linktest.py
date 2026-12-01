@@ -9,7 +9,9 @@ import sys
 import threading
 import time
 
-from tllm.host.serialport import Port
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # this repo's tllm, not an installed one
+
+from tllm.host.serialport import Port  # noqa: E402
 
 
 def main():

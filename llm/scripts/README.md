@@ -3,6 +3,9 @@
 Run from `llm/` with the venv's Python (`.venv/bin/python scripts/...`).
 Everything that talks to the board needs the right bitstream loaded
 (`make flash` for the chip, `hw/bringup/` designs for the bring-up probes).
+Each script puts this repository's `llm/` first on `sys.path`: Python adds
+the script's own folder, not the working directory, so an older `tllm`
+installed in the venv would otherwise be imported instead.
 
 ## Running models on the board
 
