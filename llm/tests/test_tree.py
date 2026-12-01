@@ -123,7 +123,7 @@ class ScriptedDrafter:
         self.path_of = {}                                  # cache index -> the path to it
 
     def logits(self, path):
-        z = np.full(8, -10.0)
+        z = np.full(16, -10.0)
         for t, l in self.table.get(tuple(path), {}).items():
             z[t] = l
         return z
@@ -215,3 +215,16 @@ def test_aligned_trees_are_bit_exact_with_the_reference_vpu(model):
                                        and np.array_equal(host.kv.v[q], plain.kv.v[q]))]
     assert bad == []
     assert m.runs < ngen // 2                                   # paths of 4 tokens a run
+
+
+def test_lookup_goes_first_in_aligned_trees():
+    # the text so far repeats "9 1": prompt lookup proposes 3 6 2 ...; the model's
+    # first choice after the root is 3 too, so the lookup chain is the main chain
+    seq = [9, 1, 3, 6, 2, 5, 9, 1]
+    table = {(): {3: 0.0, 2: -0.5}, (3,): {7: 0.0}, (2,): {4: 0.0}}
+    nodes = ScriptedDrafter(table, branch=2, temp=1.0).grow(seq, 10, lookup=4, align=8)
+    assert nodes[:4] == [(3, -1), (6, 0), (2, 1), (5, 2)]        # 3 6 2 5 from the text
+    assert (2, -1) in nodes                                     # the model's second choice beside it
+    # no lookup when the model disagrees on the first token
+    nodes = ScriptedDrafter({(): {2: 0.0, 3: -3.0}}, branch=1, temp=1.0).grow(seq, 3, lookup=4, align=8)
+    assert nodes[0] == (2, -1)

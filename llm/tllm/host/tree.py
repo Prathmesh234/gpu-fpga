@@ -38,9 +38,11 @@ class TreeDrafter:
     """A host model (BitNet large / xl) with its KV cache kept for the accepted
     text and tree steps on top of it. It only guesses: the chip decides."""
 
-    def __init__(self, which="xl", max_len=2048, branch=4, temp=0.5):
+    def __init__(self, which="xl", max_len=2048, branch=4, temp=0.5, fast=False):
+        """fast: the ternary weights kept as float32 (no int8 conversion per
+        matmul): the same trees 2-4x sooner, ~3.6 GB more RAM for BitNet-xl."""
         from tllm.models import bitnet
-        self.m = bitnet.Bitnet(which)
+        self.m = bitnet.Bitnet(which, compact=not fast)
         self.cache = self.m.new_cache(max_len)
         self.seq = []                         # tokens whose K/V the cache holds at 0..len-1
         self.branch, self.temp = branch, temp
@@ -89,9 +91,12 @@ class TreeDrafter:
         """Up to n_nodes nodes after seq[-1], best-first by path probability
         (log-probabilities divided by temp: < 1 sharpens, so the tree stays
         deep where the draft model is right). branch=1 is the chain.
-        lookup > 0: up to that many of the nodes go to the prompt-lookup
-        continuation (the tokens that followed the last ones earlier in the
-        text), merged into the tree where it agrees with it.
+        lookup > 0: the prompt-lookup continuation (the tokens that followed
+        the last ones earlier in the text) joins the tree when it agrees with
+        the draft model's first choice and is longer than one token (as
+        stream.with_lookup does for chains): with align, it is grown first,
+        as the main chain, and the draft model's alternatives around it;
+        without, up to `lookup` nodes of it are merged into the tree.
         align=8 (NACC): only trees that aligned_layout can place, returned in
         that layout - bit-exact with plain decoding on the chip."""
         branch, temp = branch or self.branch, temp or self.temp
@@ -106,13 +111,22 @@ class TreeDrafter:
             return merge_chain(nodes, look, n_nodes)
         P = len(seq) - 1                                 # the root's position
         lp = log_softmax(self.sync(seq) / temp)
-        cand, order = [], 0                              # (-path log-prob, order, parent, token)
+        if len(look) < 2 or int(np.argmax(lp)) != look[0]:
+            look = []                                    # lookup joins only where the model agrees
+        FIRST = -1e6                                     # queue priority of the lookup chain: before all
+        # candidates: (queue priority, order, parent, token, path log-prob, index in look or -1)
+        cand, order = [], 0
         for t in np.argsort(-lp)[:branch]:
-            heapq.heappush(cand, (-lp[t], order, -1, int(t)))
+            if look and int(t) == look[0]:
+                continue
+            heapq.heappush(cand, (-lp[t], order, -1, int(t), -lp[t], -1))
+            order += 1
+        if look:
+            heapq.heappush(cand, (FIRST, order, -1, look[0], -lp[look[0]], 0))
             order += 1
         nodes = []
         while cand and len(nodes) < n_nodes:
-            nlp, _, parent, tok = heapq.heappop(cand)
+            _, _, parent, tok, nlp, li = heapq.heappop(cand)
             depth = 1 if parent < 0 else nodes[parent][2] + 1
             if align and aligned_layout([(t, p) for t, p, _ in nodes] + [(tok, parent)], n_nodes, align) is None:
                 continue                                 # no slot for it: skip this candidate
@@ -125,8 +139,13 @@ class TreeDrafter:
                 a = nodes[a][1]
             allowed = list(range(P + 1)) + anc + [P + 1 + i]
             lpc = log_softmax(self.step(tok, P + 1 + i, P + depth, allowed) / temp)
+            nxt_look = look[li + 1] if (li >= 0 and li + 1 < len(look)) else None
             for t in np.argsort(-lpc)[:branch]:
-                heapq.heappush(cand, (nlp - lpc[t], order, i, int(t)))
+                if int(t) != nxt_look:
+                    heapq.heappush(cand, (nlp - lpc[t], order, i, int(t), nlp - lpc[t], -1))
+                    order += 1
+            if nxt_look is not None:
+                heapq.heappush(cand, (FIRST + li + 1, order, i, nxt_look, nlp - lpc[nxt_look], li + 1))
                 order += 1
         nodes = [(t, p) for t, p, _ in nodes]
         return aligned_layout(nodes, n_nodes, align) if align else nodes

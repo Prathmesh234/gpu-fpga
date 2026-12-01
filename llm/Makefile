@@ -153,8 +153,10 @@ bitstream:
 # The fast chip for resident models: 72 MHz (+33%; the SDRAM's limit) or 67.5
 # (+25%). Above 54 MHz most placements fail on the board although nextpnr
 # passes them (docs/bringup.md), so a fast build is used only after make
-# qualify. SEED=2 at 72 MHz is the placement of this netlist that passed it;
-# another clock or seed must be qualified first.
+# qualify. For the netlist with tree mode no 72 MHz placement has qualified
+# yet (seed 2 hangs in the long-context runs); build/tllm_fast.fs is the
+# previous netlist's qualified 72 MHz chip (seed 2: no tree mode, which the
+# resident models do not use).
 FAST_MHZ ?= 72
 FAST_SEED ?= 2
 FAST_PLL := $(if $(filter 67,$(FAST_MHZ)),67,$(FAST_MHZ))

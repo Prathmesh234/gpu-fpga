@@ -4,7 +4,7 @@
     .venv/bin/python scripts/run_streamed.py <large|xl|3B> "<prompt>" [ngen]
         [--kmax K] [--seq N] [--chunk C] [--ochunk O] [--lmchunk L]
         [--spec | --draft <large|xl> [--lookup]] [--cls absmax|mse|gptq-mse] [--cls-split N] [--hostkv]
-        [--tree [--temp T]] [--card [--card-narrow]] [--dry]
+        [--tree [--temp T]] [--card [--card-narrow]] [--compact-draft] [--dry]
 
   --kmax K       positions per weight pass (1-15): the prompt is prefilled K at
                  a time; with drafts, the current token + K-1 drafts
@@ -24,11 +24,15 @@
                  needs --hostkv and --draft, and a chip with 'V 7'); --temp T sharpens
                  the draft model's probabilities when growing the tree (default 0.5);
                  trees are laid out so the output stays exactly plain decoding's
-                 (tllm.host.tree.aligned_layout)
+                 (tllm.host.tree.aligned_layout); with --lookup the prompt-lookup
+                 continuation is the tree's main chain where the draft model agrees
   --card         the constant weights from the board's microSD card instead of
                  USB (docs/microsd.md; the card chip, make flash-sd, and a card
                  written by scripts/card/write_card.py with the same options);
                  --card-narrow: one data line (if DAT1/DAT2 fail)
+  --compact-draft  the draft model's weights as int8 (1.0 s per drafted token
+                 with BitNet-xl) instead of float32 (~0.3-0.5 s, ~3.6 GB more RAM;
+                 the 3B's own weights are freed once the stream is encoded)
   --dry          compile and print the layout and per-pass bytes, no board
 
 Best 3B configuration so far (docs/long_context.md, 86 s/token):
@@ -76,20 +80,26 @@ def main():
     ptoks = [bitnet.BOS] + sp.encode(prompt)
     prog = BitnetProgram(model, max_seq=seq, kmax=kmax, chunk=chunk, o_chunk=ochunk, lm_chunk=lm_chunk,
                          cls_quant=cls_quant, cls_split=cls_split, host_kv=hostkv, tree=tree)
-    if tree:
-        from tllm.host.tree import TreeDrafter
-        drafter = TreeDrafter(draft_name, seq + kmax + 16, temp=temp)
-    else:
-        drafter = DraftModel(draft_name, seq + kmax) if draft_name else None
-    # the drafting policy: the host model, prompt lookup, or the model with lookup where they agree
-    propose = drafter.propose if (drafter and not tree) else lookup_drafts
-    if drafter and not tree and "--lookup" in a:
-        propose = with_lookup(propose)
     img = None
     if card:
         from tllm.host.sdcard import CardImage
         img = CardImage(prog)
     plan = StreamPlan(prog, card=img)
+    # the stream is encoded: the 3B's weights (~3.6 GB) and the program's own
+    # copy of the layers (~0.8 GB) are no longer needed - which leaves room for
+    # the draft model's float32 weights (2-4x faster drafting, the same drafts)
+    prog.model, prog.layers = None, None
+    del model
+    fast = "--compact-draft" not in a
+    if tree:
+        from tllm.host.tree import TreeDrafter
+        drafter = TreeDrafter(draft_name, seq + kmax + 16, temp=temp, fast=fast)
+    else:
+        drafter = DraftModel(draft_name, seq + kmax, fast=fast) if draft_name else None
+    # the drafting policy: the host model, prompt lookup, or the model with lookup where they agree
+    propose = drafter.propose if (drafter and not tree) else lookup_drafts
+    if drafter and not tree and "--lookup" in a:
+        propose = with_lookup(propose)
     print(f"layout: ring {prog.ring_size} words @ {prog.ring_base}, kv @ {prog.kv_base}, slots {prog.slots} x{kmax}, "
           f"scratch {prog.scratch_top}, xbuf {prog.xbuf_top}; wire bytes/token: "
           f"{(plan.body_bytes + plan.tail_bytes) / 1e6:.1f} MB -> {(plan.body_bytes + plan.tail_bytes) / (link_bps / 10):.0f} s at {link_bps / 10e3:.0f} KB/s")
@@ -138,7 +148,8 @@ def main():
                   f"{time.time() - t0:.0f}s elapsed]", file=sys.stderr)
         out = run_hostkv(b, prog, plan, ptoks, ngen, propose=propose if spec else None, on_run=on_run,
                          margin=margin,
-                         tree=(lambda s, k: drafter.grow(s, k, align=8)) if tree else None)   # bit-exact layout
+                         tree=(lambda s, k: drafter.grow(s, k, align=8, lookup=4 if "--lookup" in a else 0))
+                         if tree else None)                  # align=8: the bit-exact layout
         print()
         print("text:", repr(sp.decode(ptoks[1:] + out)))
         print(f"{len(out)} tokens {out} in {time.time() - t0:.0f}s")
