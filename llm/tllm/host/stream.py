@@ -52,17 +52,46 @@ class Packed:
         self.nbytes = sum(len(c) for _, c in self.cmds)
 
 
+class CardCmd(bytes):
+    """'F' (a CMD18 frame at a segment's first block) + 'K': the chip reads the
+    segment from the microSD card into the ring and answers 0xFFFD (0xFFFC: a
+    CRC error). host_if takes no other command meanwhile, so Board.send holds
+    the link until that answer (docs/microsd.md)."""
+
+
+class CardSeg:
+    """A constant stream segment read from the card instead of sent over USB."""
+    def __init__(self, parts):
+        from tllm.host.sdcard import frame
+        self.cmds = [(n * 5 if mode == 1 else n,
+                      CardCmd(b"F" + frame(18, blk).to_bytes(6, "little") + b"K" + bytes([mode]) + struct.pack("<I", n)[:3]))
+                     for blk, mode, n in parts]
+        self.nwords = sum(w for w, _ in self.cmds)
+        self.nbytes = 0                                       # nothing over the link
+
+
 class StreamPlan:
     """Pre-encodes the position-independent part of the stream (all layers +
     lm_head) once; per run only the embedding rows (and, in host-KV mode, the
-    past K/V blocks) are new."""
-    def __init__(self, prog):
+    past K/V blocks) are new. card (tllm.host.sdcard.CardImage, written to the
+    board's card): those parts are read from the card ('F' + 'K') instead."""
+    def __init__(self, prog, card=None):
         self.prog = prog
         t0 = time.time()
+
+        def seg(section, i, w, kind):
+            if card is None:
+                return Packed(w, kind)
+            parts, j = [], 0
+            while (section, i, j) in card.where:
+                parts.append(card.where[(section, i, j)])
+                j += 1
+            assert parts, f"segment {section}/{i} is not on the card image"
+            return CardSeg(parts)
         # host-KV mode: an (L, H) placeholder where that head's past K/V block goes
-        self.body = [w if k == "kv" else Packed(w, k) for w, k in prog.stream_body()]
-        self.tail = [Packed(w, k) for w, k in prog.stream_tail()]
-        self.body_bytes = sum(s.nbytes for s in self.body if isinstance(s, Packed))
+        self.body = [w if k == "kv" else seg(0, i, w, k) for i, (w, k) in enumerate(prog.stream_body())]
+        self.tail = [seg(1, i, w, k) for i, (w, k) in enumerate(prog.stream_tail())]
+        self.body_bytes = sum(s.nbytes for s in self.body if isinstance(s, (Packed, CardSeg)))
         self.tail_bytes = sum(s.nbytes for s in self.tail)
         print(f"stream encoded in {time.time() - t0:.0f}s: {self.body_bytes / 1e6:.1f} MB/token body + "
               f"{self.tail_bytes / 1e6:.1f} MB lm_head ({len(prog.prog)} instructions)")
@@ -163,12 +192,27 @@ class Board:
         self.raw_want = 0
         self.ydata = bytearray()  # a 'Y' read's words, from its chunks
         self.ychunk = 0           # bytes of the current 'Y' chunk still to come
+        self.kdone = self.kerr = 0   # card segments in the ring (0xFFFD), with CRC errors (0xFFFC)
         self.wlock = threading.Lock()
 
-    def send(self, data):
-        """One whole command: the stream and a background readback share the link."""
+    def send(self, data, timeout=30.0):
+        """One whole command: the stream and a background readback share the
+        link. A card segment (CardCmd) holds it until the chip has read it."""
         with self.wlock:
+            if not isinstance(data, CardCmd):
+                self.p.write(data)
+                return
+            with self.lock:
+                k0 = self.kdone
             self.p.write(data)
+            deadline = time.time() + timeout
+            with self.lock:
+                while self.kdone == k0:
+                    if time.time() > deadline or self.done:
+                        raise RuntimeError("card segment: no 0xFFFD from the chip")
+                    self.lock.wait(0.5)
+                if self.kerr:
+                    raise RuntimeError(f"card segment: {self.kerr} with CRC errors (0xFFFC)")
 
     def load_program(self, prog):
         """Write IMEM ('I'). Safe while the chip waits for 'D' between runs: it
@@ -252,6 +296,9 @@ class Board:
                         self.runs_done += 1
                     elif 0xC001 <= v <= 0xC040:               # a 'Y' chunk of (v & 0xFF) words follows
                         self.ychunk = 4 * (v & 0xFF)
+                    elif v in (0xFFFD, 0xFFFC):               # a card segment is in the ring
+                        self.kdone += 1
+                        self.kerr += v == 0xFFFC
                     elif v & 0x8000:
                         k = v & 0x3FFF
                         # credits are k mod 2^14 in units of 4096 words

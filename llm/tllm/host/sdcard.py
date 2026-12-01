@@ -3,11 +3,14 @@ setup through the chip ('F' + 'X', 'J'), and the card image layout.
 
   frame(idx, arg)        a 48-bit SD command frame with its CRC7
   setup(port)            identify the card and switch it to 4 data lines
+  read_blocks(port, ..)  card blocks into the ring ('F' + 'K'), then over USB
+                         ('R'): checks, with nothing running
   CardImage(prog)        the constant segments of a weight pass, block-aligned,
                          behind a header block that names the model, so a card
                          can be checked before it is used
+  check_card(port, img)  the card in the board holds exactly this image
 
-Writing the image to a card happens on the Mac (scripts/bringup/write_card.py),
+Writing the image to a card happens on the Mac (scripts/card/write_card.py),
 never by this module.
 """
 import hashlib
@@ -73,6 +76,48 @@ def setup(port, slow_div=68, fast_div=2, wide=True):
     if port.read_exact(1, 1.0) != b"j":
         raise RuntimeError("J: no reply")
     return rca
+
+
+def read_blocks(port, blk, nblocks, ring_base, ring_lg):
+    """nblocks card blocks from blk, through the ring at ring_base (2^ring_lg
+    words, >= 128 * nblocks): (bytes, CRC error?). Only while nothing runs:
+    it reads the replies directly, and the next run's 'Q' resets the ring."""
+    n = 128 * nblocks
+    assert n <= 1 << ring_lg
+    port.write(b"Q" + struct.pack("<I", ring_base)[:3] + bytes([ring_lg]))
+    if port.read_exact(1, 1.0) != b"q":
+        raise RuntimeError("Q: no reply")
+    port.write(b"F" + frame(18, blk).to_bytes(6, "little") + b"K\x00" + struct.pack("<I", n)[:3])
+    msg = port.read_exact(2, 5.0 + n / 1e5)
+    if msg not in (b"\xfd\xff", b"\xfc\xff"):
+        raise RuntimeError(f"K: no answer from the chip ({msg.hex()}); is a card set up?")
+    port.write(b"R" + struct.pack("<I", ring_base)[:3] + struct.pack("<I", n)[:3])
+    data = port.read_exact(4 * n, 5.0 + 4 * n / 40e3)
+    if len(data) != 4 * n:
+        raise RuntimeError(f"R: {len(data)} of {4 * n} bytes")
+    return data, msg == b"\xfc\xff"
+
+
+def parse_header(block):
+    """A card image's header block -> dict (None if the card holds no image)."""
+    if bytes(block[:len(MAGIC)]) != MAGIC:
+        return None
+    o = len(MAGIC)
+    return dict(layout=bytes(block[o:o + 32]).hex(), payload=bytes(block[o + 32:o + 64]).hex(),
+                blocks=struct.unpack("<I", bytes(block[o + 64:o + 68]))[0])
+
+
+def check_card(port, img, ring_base, ring_lg):
+    """Refuse a card that does not hold exactly this image (another model or
+    layout, or none)."""
+    block, crc_bad = read_blocks(port, 0, 1, ring_base, ring_lg)
+    if crc_bad:
+        raise RuntimeError("the card's header block failed its CRC (try 1 data line or a slower SD clock)")
+    if not img.matches(block):
+        h = parse_header(block)
+        raise RuntimeError("the card holds no TLLM image" if h is None else
+                           f"the card holds another image (layout {h['layout'][:16]}, payload {h['payload'][:16]}); "
+                           f"write it with scripts/card/write_card.py and the same options as this run")
 
 
 def payloads(words, kind):

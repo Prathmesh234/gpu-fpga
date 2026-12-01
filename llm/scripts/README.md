@@ -9,7 +9,14 @@ Everything that talks to the board needs the right bitstream loaded
 | script | does |
 |--------|------|
 | `run_resident.py <model.bin> <tok.bin> "<prompt>" [n]` | llama2.c model resident in SDRAM: compile, upload, generate; `--check --vpu-ref` compares with the simulator |
-| `run_streamed.py <large\|xl\|3B> "<prompt>" [n]` | BitNet streamed from host RAM; `--kmax`, `--spec`, `--draft xl`, `--cls`, `--cls-split`, `--hostkv` (long context), `--dry` (see its docstring) |
+| `run_streamed.py <large\|xl\|3B> "<prompt>" [n]` | BitNet streamed from host RAM; `--kmax`, `--spec`, `--draft xl`, `--cls`, `--cls-split`, `--hostkv` (long context), `--card` (the weights from the board's microSD card), `--dry` (see its docstring) |
+
+## The microSD card (docs/microsd.md)
+
+| script | does |
+|--------|------|
+| `card/write_card.py <model> --image F \| --disk diskN [options]` | writes the card image of a run configuration to a file, or (with sudo) raw to a card - refusing any disk that is not a whole, external, removable SD/USB disk of 1-256 GB, and only after the identifier is typed again; reads the header and sampled blocks back |
+| `card/card_check.py [--div D] [--speed MB]` | bring-up with a card in the slot (`make flash-sd`): identification, block 0 on one and on four data lines (a CRC error only on four: DAT1/DAT2 do not reach the FPGA), which image the card holds, read speed; reads only |
 
 ## Reference runs (no board)
 

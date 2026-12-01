@@ -3,7 +3,8 @@
 
     .venv/bin/python scripts/run_streamed.py <large|xl|3B> "<prompt>" [ngen]
         [--kmax K] [--seq N] [--chunk C] [--ochunk O] [--lmchunk L]
-        [--spec | --draft <large|xl> [--lookup]] [--cls absmax|mse|gptq-mse] [--cls-split N] [--hostkv] [--dry]
+        [--spec | --draft <large|xl> [--lookup]] [--cls absmax|mse|gptq-mse] [--cls-split N] [--hostkv]
+        [--card [--card-narrow]] [--dry]
 
   --kmax K       positions per weight pass (1-15): the prompt is prefilled K at
                  a time; with drafts, the current token + K-1 drafts
@@ -17,14 +18,17 @@
   --cls Q        classifier quantization (studies/classifier_quant.py)
   --cls-split N  int8 classifier rows for token ids < N, int4 for the rest
   --hostkv       long-context mode: the KV cache in the Mac's RAM, read back
-                 after each run and streamed with the weights (docs/long_context.md;
-                 needs kmax > 1 and a bitstream with 'V 3')
+                 during the next run and streamed with the weights (docs/long_context.md;
+                 needs kmax > 1 and a bitstream with 'V 3' and 'Y')
+  --card         the constant weights from the board's microSD card instead of
+                 USB (docs/microsd.md; the card chip, make flash-sd, and a card
+                 written by scripts/card/write_card.py with the same options);
+                 --card-narrow: one data line (if DAT1/DAT2 fail)
   --dry          compile and print the layout and per-pass bytes, no board
 
-Best 3B configuration so far (docs/results.md, 137 s/token):
-    scripts/run_streamed.py 3B "The capital of France is" 20 --kmax 8 --seq 32 \
-        --chunk 576 --ochunk 800 --draft xl --cls gptq-mse --cls-split 4096
-Longer outputs: the same with --hostkv --seq 256 and more tokens.
+Best 3B configuration so far (docs/long_context.md, 86 s/token):
+    scripts/run_streamed.py 3B "The capital of France is" 60 --kmax 12 --seq 256 \
+        --chunk 576 --ochunk 800 --draft xl --lookup --cls gptq-mse --cls-split 4096 --hostkv
 """
 import struct
 import sys
@@ -32,11 +36,14 @@ import threading
 import time
 
 
-from tllm.compiler.bitnet import BitnetProgram
-from tllm.compiler.common import image_to_array
-from tllm.host.resident import Board as ResidentBoard
-from tllm.host.stream import Board, DraftModel, StreamPlan, link_bps, lookup_drafts, run_hostkv, with_lookup
-from tllm.models import bitnet
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # this repo's tllm, not an installed one
+
+from tllm.compiler.bitnet import BitnetProgram  # noqa: E402
+from tllm.compiler.common import image_to_array  # noqa: E402
+from tllm.host.resident import Board as ResidentBoard  # noqa: E402
+from tllm.host.stream import Board, DraftModel, StreamPlan, link_bps, lookup_drafts, run_hostkv, with_lookup  # noqa: E402
+from tllm.models import bitnet  # noqa: E402
 
 
 def main():
@@ -54,6 +61,7 @@ def main():
     cls_quant = a[a.index("--cls") + 1] if "--cls" in a else "absmax"     # classifier: absmax | mse | gptq-mse
     cls_split = int(a[a.index("--cls-split") + 1]) if "--cls-split" in a else 0   # int8 rows for ids < N
     hostkv = "--hostkv" in a
+    card = "--card" in a
     if hostkv and lm_chunk is None:
         lm_chunk = 512                                    # every run may end the prompt or verify drafts
     model = bitnet.Bitnet(which)
@@ -66,17 +74,26 @@ def main():
     propose = drafter.propose if drafter else lookup_drafts
     if drafter and "--lookup" in a:
         propose = with_lookup(propose)
-    plan = StreamPlan(prog)
+    img = None
+    if card:
+        from tllm.host.sdcard import CardImage
+        img = CardImage(prog)
+    plan = StreamPlan(prog, card=img)
     print(f"layout: ring {prog.ring_size} words @ {prog.ring_base}, kv @ {prog.kv_base}, slots {prog.slots} x{kmax}, "
           f"scratch {prog.scratch_top}, xbuf {prog.xbuf_top}; wire bytes/token: "
           f"{(plan.body_bytes + plan.tail_bytes) / 1e6:.1f} MB -> {(plan.body_bytes + plan.tail_bytes) / (link_bps / 10):.0f} s at {link_bps / 10e3:.0f} KB/s")
     if hostkv:
         blk = prog.wb_layout(prog.wb_n(seq - kmax))[3]
-        print(f"host KV: {prog.kv_store_words * 4 / 1e3:.0f} KB read back per position (~{prog.kv_store_words * 4 / 54e3:.1f} s); "
+        print(f"host KV: {prog.kv_store_words * 4 / 1e3:.0f} KB read back per position (~{prog.kv_store_words * 4 / 67.5e3:.1f} s); "
               f"past K/V streamed per run at position {seq - kmax}: {prog.nl * prog.nh * blk * 4 / 1e6:.1f} MB")
     if "--dry" in a:
         return
     b = Board()
+    if card:                                           # set the card up, refuse one with another image
+        from tllm.host import sdcard
+        sdcard.setup(b.p, wide="--card-narrow" not in a)
+        sdcard.check_card(b.p, img, prog.ring_base, prog.ring_log2)
+        print(f"card: {img.blocks * 512 / 1e6:.0f} MB image checked; {plan.body_bytes / 1e6:.1f} MB per pass left on USB")
     # resident image: constants, RoPE (KV is written by the chip)
     top = max(base + len(w) for base, w in prog.img.items())
     image = image_to_array(prog.img, top)
@@ -105,8 +122,8 @@ def main():
             sys.stdout.flush()
             print(f"\n[run {r['run']}: pos {r['pos']}..{r['pos'] + r['batch'] - 1}"
                   f"{' drafts ' + str(r['drafts']) if r['drafts'] else ''}: {len(r['tokens'])} tokens, "
-                  f"{r['ring_words'] * 4 / 1e6:.1f} MB in {r['stream_s']:.0f}s, "
-                  f"{r['positions_read']} positions read back in {r['readback_s']:.0f}s; "
+                  f"{r['ring_words'] * 4 / 1e6:.1f} MB in {r['stream_s']:.0f}s; the last run's K/V read back "
+                  f"during it in {r['readback_s']:.0f}s (the stream waited {r['kv_wait_s']:.1f}s); "
                   f"{time.time() - t0:.0f}s elapsed]", file=sys.stderr)
         out = run_hostkv(b, prog, plan, ptoks, ngen, propose=propose if spec else None, on_run=on_run,
                          margin=margin)
@@ -130,7 +147,7 @@ def main():
                 # the run that ends the prompt also carries drafts after the prompt
                 k = min(kmax - left, max(0, seq - plen))
                 drafts = propose(seq_toks, k)
-                b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
+                b.send(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
                 run_toks = seq_toks[pos:plen] + drafts
             else:
                 run_toks = seq_toks[pos:pos + min(kmax, left)]
@@ -156,7 +173,7 @@ def main():
             if spec:
                 k = min(kmax - 1, max(0, seq - len(seq_toks)))
                 drafts = propose(seq_toks, k)
-                b.p.write(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
+                b.send(b"D" + bytes([len(drafts)]) + struct.pack(f"<{len(drafts)}H", *drafts))
             batch = 1 + len(drafts)
             run_toks = [seq_toks[pos]] + drafts
         if pos >= plen or pos + batch >= plen:
@@ -166,7 +183,7 @@ def main():
                 with b.lock:
                     while sent + n > b.credit + prog.ring_size - margin:
                         b.lock.wait(0.5)
-                b.p.write(cmd)
+                b.send(cmd)                                # a card segment waits for the chip
                 sent += n
         runs += 1
         el = time.time() - t0

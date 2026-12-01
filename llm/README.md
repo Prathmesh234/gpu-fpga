@@ -13,7 +13,10 @@ passes; a story, where drafts are guessed less often, takes ~240 s per token):
 > largest city**
 
 The KV cache lives in the Mac's RAM, so the context is not limited by the
-board's 8 MB (docs/long_context.md); results and history: docs/results.md.
+board's 8 MB: each pass's new K/V is read back while the next pass streams
+(docs/long_context.md). Results and history: docs/results.md. The next 10x is
+a microSD card in the board's empty slot - reader built and verified in
+simulation, host tooling ready, see docs/microsd.md.
 Smaller models run entirely on the chip: llama2.c stories260K at 541
 tokens/s, stories15M at 32 tokens/s (on the 72 MHz chip).
 

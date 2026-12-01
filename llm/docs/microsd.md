@@ -59,6 +59,29 @@ apply to `K` as to `T`.
   board the card's output delay may require a quarter (13.5 / 18 MHz, 4-bit:
   ~7-9 MB/s, 5-7x the link). Above 25 MHz the card must be switched to high
   speed (CMD6) first.
-- Still to write: the host side for the board - the setup sequence with its
-  checks, the card-image writer (it must refuse any disk that is not the
-  card), and `K` streaming in `tllm/host/stream.py`.
+
+## Host side
+
+| piece | does |
+|-------|------|
+| `scripts/card/write_card.py` | writes the image of a run configuration raw to a card (sudo), refusing any disk that is not a whole, external, removable SD/USB disk of 1-256 GB, and only after its identifier is typed again; or to a file (`--image`) |
+| `scripts/card/card_check.py` | the bring-up with a card in the slot: identification, block 0 on one and four data lines (DAT1/DAT2 check), the image on the card, read speed |
+| `tllm.host.sdcard` | frames, `setup`, `read_blocks` (card -> ring -> `R`), `check_card` (refuses a card holding another image) |
+| `tllm.host.stream` | `StreamPlan(prog, card=img)`: each constant segment as `F` + `K` commands (`CardSeg`); `Board.send` holds the link until the chip's 0xFFFD, because host_if takes no command while it reads the card - a background `Y` read waits meanwhile |
+| `scripts/run_streamed.py --card` | sets the card up, checks its image, then runs with the weights from the card; only the embedding rows and the past K/V still cross USB |
+
+Tests without a card: `tests/test_card_stream.py` (the card segments deliver
+exactly the USB stream's words), `tests/test_card_writer.py` (the writer's
+refusals), `make sim-card` (the chip against a card model).
+
+## When a card arrives
+
+```sh
+make bitstream-sd && make flash-sd
+.venv/bin/python scripts/card/card_check.py --speed 64      # empty card: no image yet, but the reads work
+sudo .venv/bin/python scripts/card/write_card.py 3B --disk diskN --hostkv   # diskN from `diskutil list`
+.venv/bin/python scripts/card/card_check.py                 # the image is there
+.venv/bin/python scripts/run_streamed.py 3B "The capital of France is" 60 --kmax 12 --seq 256 \
+    --chunk 576 --ochunk 800 --draft xl --lookup --cls gptq-mse --cls-split 4096 --hostkv --card
+```
+(`make qualify FS=build/tllm54sd.fs` first: the card chip is a new placement.)
