@@ -48,6 +48,9 @@ would not help the 3B at all.
 | longer context than 32 | **done** (docs/long_context.md): the 3B 60/60 tokens bit-exact to position 66 at 123 s/token | the KV cache in the Mac's RAM: ~3.2 s of readback per final position over the 54 KB/s return path, plus 0.18 MB of past K/V per past position per pass (+2.5% at position 100, +6% at 250) |
 | K/V readback in the background (`Y`) | done (docs/long_context.md) | the readback (3-58 s a pass) runs during the next pass: 84 instead of 86 s/token; essential once a card shortens the pass |
 | a tree of drafts instead of a chain | done (docs/speculative.md): bit-exact when laid out with slot = depth (mod 8) | replayed: 8 passes instead of 10 for a 25-token story, the chain's 10 for a factual answer (docs/ablations/tree_drafts.md) |
+| wider batches (5-bit slot index, ~25 slots) | measured, not built (docs/ablations/tree_drafts.md) | at most ~9% fewer passes in the replay, for a halved weight ring |
+| faster prefill of long prompts | not built | a prompt takes one pass per 15 tokens (100 tokens: 7 passes, ~65 min before the first token). Prefill positions are final at once, so their K/V could be read back layer by layer during the run: a slot then needs 2 layers of KV store instead of 26 (25K instead of 65K words) and SDRAM would hold ~40 - with a 6-bit slot index, a 100-token prompt in 3 passes |
+| drafting from the 3B's own hidden state (EAGLE-style head on the host) | not built | the chip could send each slot's final hidden state back (3.2 KB, 0.05 s); a small head trained on the 3B's features drafts far better than a separate small model in the literature - but it needs training (the float 3B's features on a corpus, an optimizer on the Mac) |
 
 ## Levers for the resident models
 

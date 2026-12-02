@@ -228,3 +228,14 @@ def test_lookup_goes_first_in_aligned_trees():
     # no lookup when the model disagrees on the first token
     nodes = ScriptedDrafter({(): {2: 0.0, 3: -3.0}}, branch=1, temp=1.0).grow(seq, 3, lookup=4, align=8)
     assert nodes[0] == (2, -1)
+
+
+def test_aligned_layout_three_lanes():
+    from tllm.host.tree import aligned_layout
+    # three nodes at depth 1 need slots 1, 9, 17; a child of the lane-2 node goes to 18
+    nodes = [(5, -1), (6, -1), (7, -1), (8, 2)]
+    out = aligned_layout(nodes, 24)
+    assert out[0] == (5, -1) and out[8] == (6, -1) and out[16] == (7, -1) and out[17] == (8, 16)
+    assert aligned_layout(nodes, 17) is None                    # no slot 18
+    # the same tree in any order the growth may add it lays out the same way
+    assert all(p < i for i, (_, p) in enumerate(out))

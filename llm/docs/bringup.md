@@ -103,10 +103,15 @@ Facts about the Tang Nano 20K and the open-source flow that cost time to find.
   RAM's) are now registered, `make dsp-check` limits every LUT RAM's read
   path, and the netlist got 0.5% smaller. The rebuilt 72 MHz seed 2 then
   passed every board test up to the second long-context run, where it still
-  hung - so something else is marginal at 72 MHz too (the SDRAM's I/O
-  timing, which no constraint covers, is the next suspect). The 3B is
-  link-bound and runs at 54 MHz; the resident models keep the previous
-  netlist's qualified 72 MHz chip. The board tests stop on a
+  hung - so something else is marginal at 72 MHz too. The SDRAM's read
+  capture is the obvious suspect - its 32 flops sit in the fabric wherever
+  nextpnr puts them, and no constraint covers the pin-to-flop path - but the
+  distances do not explain it: the three placements that qualified at 72 MHz
+  have their farthest capture flop 35-73 tiles from its pin, the six that
+  failed 18-33 (a capture can miss its window early as well as late, so this
+  is not proof either way). A real fix would capture in the I/O cells or at a
+  calibrated phase. The 3B is link-bound and runs at 54 MHz; the resident
+  models keep the previous netlist's qualified 72 MHz chip. The board tests stop on a
   watchdog, so a chip that stops answering fails `make qualify` instead of
   hanging it.
 - Placement, not timing, is the binding limit: nextpnr finds no legal

@@ -153,36 +153,33 @@ class TreeDrafter:
 
 def aligned_layout(nodes, n_slots, nacc=NACC):
     """Place a tree so that each node's slot (1-based after the root) equals
-    its depth modulo nacc: depth d goes to slot d (the main chain: its parent
-    must sit in slot d - 1) or d + nacc (any depth-(d-1) parent), within
-    n_slots slots. Empty slots below the last used one become placeholders
-    (token -1, a child of the root that no node attends to and walk never
-    follows). Returns the nodes in slot order, or None if the tree does not fit."""
+    its depth modulo nacc: a node at depth d goes to slot d + nacc * lane,
+    lane 0 being the main chain. A node's lane is at least its parent's (the
+    root counts as lane 0), which keeps every parent in an earlier slot; at
+    each depth the nodes take the lowest free lanes, those whose parents sit
+    in lower lanes first. Empty slots below the last used one become
+    placeholders (token -1, a child of the root that no node attends to and
+    walk never follows). Returns the nodes in slot order, or None if the tree
+    does not fit in n_slots slots."""
     depth = []
     for t, p in nodes:
         depth.append(1 if p < 0 else depth[p] + 1)
-    slot_of = {}                                         # node index -> slot (1-based)
+    lane = {}
     for d in range(1, max(depth, default=0) + 1):
         at_d = [i for i in range(len(nodes)) if depth[i] == d]
-        main_parent = 0 if d == 1 else next((s for i, s in slot_of.items() if s == d - 1), None)
-        main = [i for i in at_d if (nodes[i][1] < 0 and d == 1) or
-                (nodes[i][1] >= 0 and slot_of.get(nodes[i][1]) == main_parent and main_parent)]
-        free = [d] if (main and d <= n_slots) else []
-        if d + nacc <= n_slots:
-            free.append(d + nacc)
-        if len(at_d) > len(free):
-            return None
-        if main and d <= n_slots:
-            slot_of[main[0]] = d
-            rest = [i for i in at_d if i != main[0]]
-        else:
-            rest = at_d
-        for i in rest:
-            if d + nacc > n_slots or (d + nacc) in slot_of.values():
+        plane = {i: 0 if nodes[i][1] < 0 else lane[nodes[i][1]] for i in at_d}
+        used = set()
+        for i in sorted(at_d, key=lambda i: (plane[i], i)):
+            j = plane[i]
+            while j in used:
+                j += 1
+            if d + nacc * j > n_slots:
                 return None
-            slot_of[i] = d + nacc
-    if not slot_of:
+            used.add(j)
+            lane[i] = j
+    if not lane:
         return []
+    slot_of = {i: depth[i] + nacc * lane[i] for i in lane}
     out = [(-1, -1)] * max(slot_of.values())             # placeholders: children of the root
     for i, s in slot_of.items():
         p = nodes[i][1]

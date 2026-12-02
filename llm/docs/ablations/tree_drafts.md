@@ -52,6 +52,17 @@ over the ten texts. Prompt lookup grown first as the tree's main chain
 passes, against the chain's 10 and 9 with lookup - and two passes overall,
 at the price of one each on two texts where its long continuation was wrong.
 
+### More slots?
+
+kmax is 15 because the controller indexes slots with 4 bits; SDRAM would
+hold ~25 slots for the 3B (with a 256K-word ring), and the MXU would still
+finish within the stream. Replayed with aligned trees and lookup (three
+lanes per depth from 17 slots on), on the eight texts both widths finished:
+58 passes at kmax 15, **60 at kmax 20, 53 at kmax 25** - the factual
+answer even needs 11 passes at kmax 20 against 8 at 15, as the bigger
+budget changes which branches the growth picks. At most ~9% for 5-bit slot
+indices and a halved ring: not built.
+
 ## On the board
 
 The 3B, "Once upon a time", 25 tokens, `--kmax 15 --seq 256 --hostkv --tree`
@@ -59,6 +70,11 @@ The 3B, "Once upon a time", 25 tokens, `--kmax 15 --seq 256 --hostkv --tree`
 s/token**, tokens per pass 5, 3, 3, 3, 1, 5, 2, 3 - exactly the replay's -
 and the same 25 tokens as the chain-drafted run (11 passes, 242 s/token), as
 bit-exactness requires.
+
+The 60-token answer with prompt lookup as the tree's main chain
+(`--tree --lookup`): **8 passes, 4470 s = 74.5 s/token** (2, 10, 4, 7, 1, 9,
+15, 15 tokens - the replay's), against 9 passes and 84 s/token for the chain
+with lookup; the same 60 tokens.
 
 ## Method
 

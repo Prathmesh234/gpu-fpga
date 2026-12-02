@@ -171,3 +171,23 @@ tree, laid out so the output stays plain decoding's (docs/speculative.md).
 
 25 tokens in 8 passes (3.1 per pass) instead of 11 with a chain: 4446 s, 178
 s/token, the same tokens.
+
+## BitNet 3B, the 60-token answer with a tree and prompt lookup
+
+The same command as the 60-token runs with `--kmax 15 --tree --lookup`: the
+prompt-lookup continuation is the tree's main chain where the draft model's
+first choice agrees, the model's alternatives around it (aligned).
+
+| pass | chip confirmed | seconds |
+|------|----------------|---------|
+| 1 | 2 | 549 |
+| 2 | 10 | 576 (drafting slowed by a study running beside it) |
+| 3 | 4 | 562 |
+| 4 | 7 | 554 |
+| 5 | 1 | 555 |
+| 6 | 9 | 556 |
+| 7 | 15 | 558 |
+| 8 | 15 (12 needed) | 561 |
+
+60 tokens in 8 passes (7.5 per pass), 4470 s = 74.5 s/token, exactly the
+replay's passes and the same tokens as every earlier run.

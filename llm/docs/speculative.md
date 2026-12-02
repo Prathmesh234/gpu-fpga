@@ -128,6 +128,7 @@ K/V between runs (docs/long_context.md).
 | BitNet 3B, kmax 8, "The capital of France is" | BitNet-xl | **20 tokens in 5 passes, 137 s/token**, 20/20 = reference |
 | BitNet 3B, kmax 8, "Once upon a time" | BitNet-xl | 25 tokens in 11 passes (2.3 per pass, 242 s/token) |
 | BitNet 3B, kmax 15, "Once upon a time", K/V on the host | BitNet-xl, a tree (aligned) | **the same 25 tokens in 8 passes (3.1 per pass), 178 s/token** |
+| BitNet 3B, kmax 15, "The capital of France is", K/V on the host | BitNet-xl, a tree with prompt lookup as its main chain | **60 tokens in 8 passes (7.5 per pass), 74.5 s/token** |
 
 Story text has more free choices (adjectives, names) where the draft model
 guesses differently from the 3B; factual text drafts better. Pass-by-pass

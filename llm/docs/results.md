@@ -17,7 +17,7 @@ streamed models, the weights and drafts.
 | stories15M | 15 M | SDRAM, int4, 128 context | 100/100 at 54 and 72 MHz, 40/40 at 67.5 MHz, bit-exact | **32.3 tok/s at 72 MHz** (30.7 at 67.5, 24.2 at 54) |
 | tiny BitNet-shaped test model | — | streamed | bit-exact at kmax 1, 3, 4 with and without drafts | link-bound |
 | BitNet b1.58 large | 0.7 B | streamed from host RAM | bit-exact vs the reference | 125 s per weight pass |
-| **BitNet b1.58 3B** | **3.3 B** | streamed from host RAM | **20/20 and 25/25 tokens bit-exact** | **137 s/token** (factual prompt), 242 s/token (story); now 84 and **178 s/token** (below) |
+| **BitNet b1.58 3B** | **3.3 B** | streamed from host RAM | **20/20 and 25/25 tokens bit-exact** | **137 s/token** (factual prompt), 242 s/token (story); now **74.5** and **178 s/token** (below) |
 | **BitNet b1.58 3B, long context** | **3.3 B** | streamed, KV cache in host RAM | **60/60 tokens bit-exact, to position 65** (the on-board cache stops at 32) | **86 s/token** (batches of 12, xl + lookup drafts); 123 s/token with batches of 8 |
 
 ## BitNet b1.58 3B (current configuration)
@@ -64,7 +64,10 @@ where the two agree (`--kmax 12 --lookup`, the 54 MHz chip), the same 60
 tokens took **9 passes, 5148 s = 86 s/token** - all 60 equal to the
 simulator's again (docs/ablations/tokens_per_pass.md). With the K/V read
 back during the next pass (`Y`, docs/long_context.md): the same 60 tokens
-and passes in **5014 s = 84 s/token**.
+and passes in **5014 s = 84 s/token**. With a tree of drafts whose main
+chain is the prompt-lookup continuation where the draft model agrees
+(`--kmax 15 --tree --lookup`, aligned): the same 60 tokens in **8 passes,
+4470 s = 74.5 s/token**.
 
 ## History of the 3B
 
@@ -77,6 +80,7 @@ and passes in **5014 s = 84 s/token**.
 | night | batches of up to 12 positions (16-entry per-position state) and prompt lookup where it agrees with xl: 9 passes instead of 13 for the same 60 tokens | **86 s** |
 | Nov 30 | the K/V read back during the next pass (`Y`), replies at 67.5 KB/s | **84 s** |
 | | a tree of drafts per pass (aligned, bit-exact), kmax 15 - the story | **178 s** (story; was 242) |
+| Dec 1 | the tree with prompt lookup as its main chain - the 60-token answer | **74.5 s** |
 
 ## BitNet-large (0.7B)
 
