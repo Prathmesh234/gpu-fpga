@@ -91,9 +91,22 @@ Facts about the Tang Nano 20K and the open-source flow that cost time to find.
   docs/ablations/area.md): seed 2 qualified, seed 1 failed one of the
   long-context runs (a wrong K at position 39). With the background read
   engine (`Y`, 79.6%): seed 2 qualified, the first one tried. With tree mode
-  (80.5%): seed 2 hangs in the long-context runs on every try, while the
-  same netlist at 54 MHz passes everything. Over all netlists 13 of 19
-  placements tried above 54 MHz have failed. The board tests stop on a
+  (80.5%): seeds 1 and 2 hang in the board tests, while the same netlist
+  at 54 MHz passes everything. Over all netlists 15 of 21 placements tried
+  above 54 MHz have failed.
+- **Untimed LUT-RAM reads.** Like the multipliers, Gowin's LUT RAMs
+  (RAM16SDP4) read asynchronously and nextpnr never reports the path through
+  them. `hw/syn/dsp_paths.py --ram` found the argmax RAM (`best[]` in
+  ctrl.sv) behind 2 LUT levels and 4 carry cells of address logic and in
+  front of a 32-bit compare - 6 LUT levels and 36 carry cells around one
+  untimed read, which tree mode had lengthened. Its reads (and the draft
+  RAM's) are now registered, `make dsp-check` limits every LUT RAM's read
+  path, and the netlist got 0.5% smaller. The rebuilt 72 MHz seed 2 then
+  passed every board test up to the second long-context run, where it still
+  hung - so something else is marginal at 72 MHz too (the SDRAM's I/O
+  timing, which no constraint covers, is the next suspect). The 3B is
+  link-bound and runs at 54 MHz; the resident models keep the previous
+  netlist's qualified 72 MHz chip. The board tests stop on a
   watchdog, so a chip that stops answering fails `make qualify` instead of
   hanging it.
 - Placement, not timing, is the binding limit: nextpnr finds no legal

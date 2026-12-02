@@ -45,6 +45,23 @@ apply to `K` as to `T`.
 | `make sim-card` | the whole chip with the card model: setup through `J`/`X`, every constant segment of the tiny model's runs from the card (230 `K` commands), the embedding rows over `T` - the tokens equal the simulator's |
 | on the board | needs a card: the setup sequence, a check of DAT1/DAT2 (4-bit reads with CRC), then the stream tests and `make board-soak` |
 
+## What stays on USB, and what it will cost
+
+With the weights on the card a 3B pass shrinks from ~560 s to roughly a
+minute, so what still crosses USB becomes the bottleneck:
+
+| per pass | over USB today | share of a ~60 s card pass |
+|----------|----------------|----------------------------|
+| embedding rows | 13 KB a position | negligible |
+| past K/V (long-context mode) | 0.18 MB per past position: 4.4 MB at position 25, 44 MB at 250 | 6% at position 25, 57% at 250 |
+| K/V readback (FPGA -> Mac, 67.5 KB/s) | 173 KB per final position: ~17 s for 6.7 positions | hidden by `Y` if under the pass |
+| drafting (host) | 5-14 s | 10-20% unless hidden |
+
+So with a card, long contexts need the past K/V off USB too. The natural
+place is the card itself: the chip would write each pass's final K/V to a
+card region (CMD25, CRC16 per data line - the reader's other half) and read
+it back with the weights, ~1 MB of writes per pass. Not built.
+
 ## Budget and risks
 
 - Area: `SD = 1` adds 404 LUT + 47 ALU + 319 flip-flops in synthesis. It did

@@ -166,18 +166,26 @@ module ctrl #(
     reg        b_we;
     reg [3:0]  b_wa;
     reg [47:0] b_wd;
+    // The LUT RAMs read asynchronously, and nextpnr does not time that read:
+    // read address -> data -> the 32-bit argmax compare -> state was an untimed
+    // path of ~6 LUT levels and 36 carry cells (hw/syn/dsp_paths.py --ram) that
+    // 72 MHz placements failed on. Both reads are registered: the data of
+    // address a is there one cycle after a was presented.
     wire [3:0] b_ra;            // set below, after the state register
-    wire [47:0] b_rd = best[b_ra];
+    reg  [47:0] b_rd;
     wire [31:0] bkey_r = b_rd[47:16];
     wire [15:0] bidx_r = b_rd[15:0];
     wire [3:0] d_ra;
-    wire [15:0] draft_r = draft[d_ra];
+    reg  [15:0] draft_r;
+    reg        rd_ok;           // S_ACC / S_EMIT: the registered reads hold this step's address
     always @(posedge clk) if (b_we) best[b_wa] <= b_wd;
     reg [15:0] h_arg;           // H*hs_scr for argmax row offsets (16 bits)
     reg [3:0]  acc;
     reg [3:0]  emi;
     always @(posedge clk) begin
         if (dr_we) draft[dr_waddr] <= dr_wdata;
+        b_rd <= best[b_ra];
+        draft_r <= draft[d_ra];
     end
     assign d_pos = pe;
     always @(posedge clk) begin
@@ -414,24 +422,29 @@ module ctrl #(
                         // token = the prompt's last, at batch index plen-1-pos) or a
                         // generation run (current token at index 0)
                         aoff <= (pos < plen) ? (plen[3:0] - 4'd1 - pos[3:0]) : 4'd0;
-                        acc <= 4'd0; emi <= 4'd0; st <= S_ACC;
+                        acc <= 4'd0; emi <= 4'd0; st <= S_ACC; rd_ok <= 1'b0;
                         // tree mode: no verification here - every slot's prediction from
                         // the current token on goes to the host, which walks the tree
                         if (tree_en) begin
                             acc <= batch[3:0] - 4'd1 - ((pos < plen) ? (plen[3:0] - 4'd1 - pos[3:0]) : 4'd0);
                             samp <= 16'd0;      // no current token of its own: the host picks it
-                            st <= S_EMIT;
+                            st <= S_EMIT;       // (rd_ok cleared above)
                         end
                     end
                 end
-                // count the drafts that equal the chip's own prediction one position earlier
-                S_ACC: begin
+                // count the drafts that equal the chip's own prediction one position
+                // earlier (two cycles a step: the reads of best / draft are registered)
+                S_ACC: if (!rd_ok) rd_ok <= 1'b1;
+                else begin
+                    rd_ok <= 1'b0;
                     if (acc < nd_run && ({1'b0, aoff} + {1'b0, acc} + 5'd1 < {1'b0, batch}) && bidx_r == draft_r)
                         acc <= acc + 4'd1;
                     else begin samp <= bidx_r; emi <= 4'd0; st <= S_EMIT; end
                 end
-                // emit the accepted drafts, then the prediction after them
-                S_EMIT: begin
+                // emit the accepted drafts, then the prediction after them (two cycles a token)
+                S_EMIT: if (!rd_ok) rd_ok <= 1'b1;
+                else begin
+                    rd_ok <= 1'b0;
                     tok_valid <= 1'b1;
                     tok_out <= tree_en ? bidx_r : (emi < acc) ? draft_r : samp;
                     emitted <= emitted + 1'b1;

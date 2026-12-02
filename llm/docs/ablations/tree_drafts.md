@@ -25,6 +25,33 @@ so an alternative at depth d takes the slot the chain would use for depth
 d + 8, and it costs one of those passes: **8 instead of 10** on the story, still 10 on the factual
 text.
 
+## Ten texts
+
+`--more` adds eight prompts (physics, food, history, advice, code, Q&A, a
+list, a story) whose continuations the float 3B generates (40 greedy tokens
+each) - a stand-in for the chip's own greedy tokens, fine for comparing
+policies. kmax 15, BitNet-xl:
+
+| text | chain | aligned tree | aligned tree + lookup |
+|------|-------|--------------|-----------------------|
+| factual (board), 60 tokens | 10 (9 with lookup) | 10 | **8** |
+| story (board), 25 tokens | 10 | **8** | **8** |
+| "The theory of relativity states that" | 9 | **7** | **7** |
+| "My favorite food is" (repeats itself) | 5 | 5 | 5 |
+| "In 1492, Columbus" | 7 | 7 | 7 |
+| "The best way to learn programming is" | 7 | **6** | **6** |
+| "def fibonacci(n):" | 9 | **8** | 9 |
+| "Q: What is the boiling point of water?" | 8 | 8 | 8 |
+| "The three primary colors are" | 11 | **10** | 11 |
+| "Once upon a time there was a dragon who" | 10 | 9 | **8** |
+| **all, 405 tokens** | **86** (4.71 per pass) | **78** (5.19 per pass) | **77** (5.26 per pass) |
+
+The aligned tree never needs more passes than the chain and needs 9% fewer
+over the ten texts. Prompt lookup grown first as the tree's main chain
+(`grow(lookup=4, align=8)`) wins the board's factual answer outright - 8
+passes, against the chain's 10 and 9 with lookup - and two passes overall,
+at the price of one each on two texts where its long continuation was wrong.
+
 ## On the board
 
 The 3B, "Once upon a time", 25 tokens, `--kmax 15 --seq 256 --hostkv --tree`
